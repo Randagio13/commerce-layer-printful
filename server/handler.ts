@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Catalog } from './catalog.ts'
 import { type CommerceLayer, readClaims } from './commerceLayer.ts'
+import type { Orders } from './orders.ts'
 import { ApiError, HttpError } from './request.ts'
 
 /**
@@ -25,11 +26,18 @@ async function authorize(cl: CommerceLayer, header: string | undefined): Promise
   }
 }
 
-export function createHandler(cl: CommerceLayer, catalog: Catalog) {
+export function createHandler(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
   async function route(method: string, url: URL): Promise<unknown> {
     const priceListId = url.searchParams.get('priceListId') || undefined
     if (method === 'GET' && url.pathname === '/api/price-lists') return catalog.listPriceLists()
     if (method === 'GET' && url.pathname === '/api/products') return catalog.listProducts()
+
+    if (method === 'GET' && url.pathname === '/api/problems') return orders.listProblems()
+    const shipmentId = /^\/api\/problems\/(\w+)\/retry$/.exec(url.pathname)?.[1]
+    if (method === 'POST' && shipmentId) {
+      await orders.retry(shipmentId)
+      return {}
+    }
 
     const [, productId, action] = /^\/api\/products\/(\d+)(?:\/(.+))?$/.exec(url.pathname) ?? []
     if (productId && method === 'GET' && !action) return catalog.getProduct(Number(productId), priceListId)

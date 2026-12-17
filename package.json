@@ -9,6 +9,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "db": "docker compose up -d --wait",
     "server": "node --env-file=.env --watch server/index.ts",
     "app": "vite",
     "app:link": "node --env-file=.env scripts/dev-link.ts",
@@ -18,6 +19,7 @@
   },
   "dependencies": {
     "@commercelayer/app-elements": "^10.1.1",
+    "pg": "^8.23.1",
     "query-string": "^9.5.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -27,7 +29,9 @@
     "wouter": "^3.13.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@types/node": "^24.19.5",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.2.0",

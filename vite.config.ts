@@ -5,5 +5,5 @@ export default defineConfig({
   plugins: [react()],
   // app-elements installs its own pinned React, and two copies break hooks
   resolve: { dedupe: ['react', 'react-dom', 'react-hook-form'] },
-  server: { proxy: { '/api': 'http://localhost:3000' } },
+  server: { proxy: { '/api': 'http://localhost:4010' } },
 })

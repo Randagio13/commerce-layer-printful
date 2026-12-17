@@ -4,6 +4,18 @@ export interface Resource {
   id: string
   type: string
   attributes: Record<string, any>
+  relationships?: Record<string, { data?: Reference | Reference[] | null }>
+}
+
+export interface Reference {
+  type: string
+  id: string
+}
+
+export interface WithRelated {
+  resource: Resource
+  /** The included resources behind a relationship, empty when there are none. */
+  related: (from: Resource, name: string) => Resource[]
 }
 
 export interface CommerceLayerCredentials {
@@ -54,18 +66,28 @@ export function commerceLayer({ slug, clientId, clientSecret }: CommerceLayerCre
     })
   }
 
-  const link = (resources: Record<string, { type: string; id: string }>) =>
+  const link = (resources: Record<string, Reference>) =>
     Object.fromEntries(Object.entries(resources).map(([key, { type, id }]) => [key, { data: { type, id } }]))
 
   return {
     slug,
-    isTest: async () => readClaims(await getToken()).test,
+    /** Anything that is not explicitly live counts as test. */
+    isTest: async () => readClaims(await getToken()).test !== false,
 
     tokenInfo: (userToken: string) =>
       request(`${host}/oauth/tokeninfo`, { headers: { Authorization: `Bearer ${userToken}` } }),
 
     fetchOne: async (type: string, id: string): Promise<Resource> =>
       (await api(`${type}/${encodeURIComponent(id)}`)).data,
+
+    async fetchWith(type: string, id: string, include: string): Promise<WithRelated> {
+      const { data, included = [] } = await api(`${type}/${encodeURIComponent(id)}?include=${include}`)
+      const related = (from: Resource, name: string) =>
+        [from.relationships?.[name]?.data ?? []]
+          .flat()
+          .flatMap((ref) => (included as Resource[]).filter((item) => item.type === ref.type && item.id === ref.id))
+      return { resource: data, related }
+    },
 
     /** Fetches every page. */
     async list(type: string, filters: Record<string, string> = {}): Promise<Resource[]> {
@@ -83,13 +105,13 @@ export function commerceLayer({ slug, clientId, clientSecret }: CommerceLayerCre
     create: async (
       type: string,
       attributes: Record<string, unknown>,
-      related: Record<string, { type: string; id: string }> = {},
+      related: Record<string, Reference> = {},
     ): Promise<Resource> => (await api(type, 'POST', { type, attributes, relationships: link(related) })).data,
 
     update: async (
-      { type, id }: Resource,
+      { type, id }: Reference,
       attributes: Record<string, unknown>,
-      related: Record<string, { type: string; id: string }> = {},
+      related: Record<string, Reference> = {},
     ): Promise<Resource> =>
       (await api(`${type}/${id}`, 'PATCH', { type, id, attributes, relationships: link(related) })).data,
   }

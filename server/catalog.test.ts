@@ -5,6 +5,7 @@ import { afterEach, beforeEach, mock, test } from 'node:test'
 import { catalog } from './catalog.ts'
 import { commerceLayer, type Resource } from './commerceLayer.ts'
 import { createHandler } from './handler.ts'
+import type { Orders } from './orders.ts'
 import { printful } from './printful.ts'
 
 // In-memory Commerce Layer and Printful behind a fake fetch
@@ -217,7 +218,7 @@ test('products with more than one page of variants import once each, through rat
 
 test('only a permitted user of the connected organization and mode gets in', async (t) => {
   const { cl, products } = setup()
-  const server = createServer(createHandler(cl, products)).listen(0)
+  const server = createServer(createHandler(cl, products, {} as Orders)).listen(0)
   t.after(() => server.close())
   const call = async (token?: string, path = 'products/7', method = 'GET') => {
     const url = `http://localhost:${(server.address() as AddressInfo).port}/api/${path}`

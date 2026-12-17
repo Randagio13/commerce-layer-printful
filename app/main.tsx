@@ -1,6 +1,7 @@
 import { type ClAppProps, createApp, ErrorBoundary, I18NProvider, TokenProvider } from '@commercelayer/app-elements'
 import { useState } from 'react'
 import { Route, Switch } from 'wouter'
+import { ProblemsPage } from './ProblemsPage.tsx'
 import { ProductList } from './ProductList.tsx'
 import { ProductPage } from './ProductPage.tsx'
 import '@commercelayer/app-elements/vendor.css'
@@ -12,6 +13,9 @@ function App() {
     <Switch>
       <Route path="/products/:id">
         {({ id }) => <ProductPage key={id} id={id} priceListId={priceListId} onPriceListChange={setPriceListId} />}
+      </Route>
+      <Route path="/problems">
+        <ProblemsPage />
       </Route>
       <Route>
         <ProductList />
