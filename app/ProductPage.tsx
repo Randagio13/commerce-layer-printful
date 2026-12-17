@@ -1,0 +1,202 @@
+import {
+  Alert,
+  Badge,
+  Button,
+  InputSimpleSelect,
+  PageLayout,
+  Section,
+  Spacer,
+  Spinner,
+  Table,
+  Td,
+  Text,
+  Th,
+  Tr,
+  toast,
+  useConfirmDialog,
+} from '@commercelayer/app-elements'
+import { useState } from 'react'
+import { useLocation } from 'wouter'
+import type { CatalogProduct, CatalogVariant, ImportResult } from '../server/catalog.ts'
+import { useApi, useGet } from './api.ts'
+
+interface PriceList {
+  id: string
+  name: string
+  currency: string
+}
+
+const statusBadge = {
+  new: { label: 'To import', variant: 'secondary' },
+  linked: { label: 'Linked', variant: 'success-solid' },
+  conflict: { label: 'Conflict', variant: 'warning-solid' },
+  unavailable: { label: 'Unavailable', variant: 'secondary' },
+} as const
+
+const conflictNote = {
+  existing_sku: 'This SKU code already exists in Commerce Layer.',
+  linked_elsewhere: 'This SKU is already linked to another Printful variant.',
+  duplicate_code: 'Another variant uses the same SKU code. Change it in Printful.',
+}
+
+const priceNote = {
+  set: '',
+  missing: 'Price will be imported',
+  currency_mismatch: 'Price not imported: different currency from the price list',
+  no_retail_price: 'Price not imported: no retail price in Printful',
+}
+
+function noteFor({ status, conflict, priceStatus }: CatalogVariant): string {
+  if (status === 'unavailable') return 'Ignored or not set up in Printful.'
+  if (conflict) return conflictNote[conflict]
+  return priceStatus ? priceNote[priceStatus] : ''
+}
+
+interface Props {
+  id: string
+  priceListId: string
+  onPriceListChange: (id: string) => void
+}
+
+export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
+  const call = useApi()
+  const [, setLocation] = useLocation()
+  const { data: priceLists, error: priceListsError } = useGet<PriceList[]>('price-lists')
+  const { data: product, error, mutate } = useGet<CatalogProduct>(`products/${id}?priceListId=${priceListId}`)
+  const [importing, setImporting] = useState(false)
+  const [failed, setFailed] = useState<ImportResult['errors']>([])
+  const [toLink, setToLink] = useState<CatalogVariant>()
+  const { show: confirmLink, ConfirmDialog } = useConfirmDialog()
+
+  const pending = product?.variants.filter(
+    ({ status, priceStatus }) => status === 'new' || (status === 'linked' && priceStatus === 'missing'),
+  )
+
+  async function runImport() {
+    setImporting(true)
+    try {
+      const { errors, ...updated } = await call<ImportResult>(`products/${id}/import?priceListId=${priceListId}`, 'POST')
+      setFailed(errors)
+      await mutate(updated, { revalidate: false })
+      if (errors.length === 0) toast('Import completed', { type: 'success' })
+    } catch (cause) {
+      toast((cause as Error).message, { type: 'error' })
+      await mutate()
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  async function link(variant: CatalogVariant) {
+    try {
+      await call(`products/${id}/variants/${variant.id}/link`, 'POST')
+      toast(`${variant.skuCode} linked`, { type: 'success' })
+    } catch (cause) {
+      toast((cause as Error).message, { type: 'error' })
+    }
+    await mutate()
+  }
+
+  const loadError = error ?? priceListsError
+  return (
+    <PageLayout
+      title={product?.name ?? 'Product'}
+      navigationButton={{ label: 'Catalog', onClick: () => setLocation('/') }}
+    >
+      {loadError ? (
+        <Alert status="error">{loadError.message}</Alert>
+      ) : !product || !priceLists ? (
+        <Spinner />
+      ) : (
+        <>
+          <InputSimpleSelect
+            id="price-list"
+            label="Price list"
+            hint={{ text: 'Printful retail prices go here. Existing prices are never changed.' }}
+            value={priceListId}
+            disabled={importing}
+            onChange={(event) => onPriceListChange(event.currentTarget.value)}
+            options={[
+              { value: '', label: 'Select a price list' },
+              ...priceLists.map(({ id, name, currency }) => ({ value: id, label: `${name} (${currency})` })),
+            ]}
+          />
+          <Spacer top="6" bottom="14">
+            <Button onClick={runImport} disabled={importing || !priceListId || !pending?.length}>
+              {importing
+                ? 'Importing, this can take a minute...'
+                : pending?.length
+                  ? `Import ${pending.length === 1 ? '1 variant' : `${pending.length} variants`}`
+                  : 'Nothing to import'}
+            </Button>
+          </Spacer>
+          {failed.length > 0 && (
+            <Spacer bottom="14">
+              <Alert status="error">
+                {failed.map(({ variantId, message }) => (
+                  <div key={variantId}>
+                    {product.variants.find((variant) => variant.id === variantId)?.skuCode}: {message}
+                  </div>
+                ))}
+              </Alert>
+            </Spacer>
+          )}
+          <Section title="Variants">
+            <Table
+              thead={
+                <Tr>
+                  <Th>Variant</Th>
+                  <Th>Retail price</Th>
+                  <Th>Status</Th>
+                </Tr>
+              }
+              tbody={product.variants.map((variant) => (
+                <Tr key={variant.id}>
+                  <Td>
+                    <Text tag="div" weight="semibold">
+                      {variant.name}
+                    </Text>
+                    <Text tag="div" size="small" variant="info">
+                      {variant.skuCode}
+                    </Text>
+                  </Td>
+                  <Td>{variant.retailPrice ? `${variant.retailPrice} ${variant.currency}` : '-'}</Td>
+                  <Td>
+                    <Badge variant={statusBadge[variant.status].variant}>{statusBadge[variant.status].label}</Badge>
+                    <Text tag="div" size="small" variant="info">
+                      {noteFor(variant)}
+                    </Text>
+                    {variant.status === 'conflict' && variant.conflict !== 'duplicate_code' && (
+                      <Button
+                        variant="link"
+                        disabled={importing}
+                        onClick={() => {
+                          setToLink(variant)
+                          confirmLink()
+                        }}
+                      >
+                        Link existing SKU
+                      </Button>
+                    )}
+                  </Td>
+                </Tr>
+              ))}
+            />
+          </Section>
+          {toLink && (
+            <ConfirmDialog
+              icon="warning"
+              title={`Link ${toLink.skuCode} to Printful?`}
+              description={
+                toLink.conflict === 'linked_elsewhere'
+                  ? 'This SKU will stop being fulfilled by its current Printful variant and will use this one instead.'
+                  : 'Printful will fulfill this SKU from now on. It moves to the Printful shipping category, so check that its shipping methods still apply.'
+              }
+              confirm={{ label: 'Link SKU', variant: 'primary', onClick: () => link(toLink) }}
+            />
+          )}
+        </>
+      )}
+    </PageLayout>
+  )
+}

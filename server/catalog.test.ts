@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { afterEach, beforeEach, mock, test } from 'node:test'
+import { catalog } from './catalog.ts'
+import { commerceLayer, type Resource } from './commerceLayer.ts'
+import { createHandler } from './handler.ts'
+import { printful } from './printful.ts'
+
+// In-memory Commerce Layer and Printful behind a fake fetch
+type Stored = Resource & { relationships: Record<string, { data: { type: string; id: string } }> }
+let db: Stored[]
+let variants: Array<Record<string, unknown>>
+let rateLimitNext: boolean
+let refuseCode: string | undefined
+let tokenPermissions: Record<string, { actions: string[] }>
+const realFetch = globalThis.fetch
+
+const jwt = (slug = 'demo', isTest = true) =>
+  `x.${Buffer.from(JSON.stringify({ organization: { slug }, test: isTest, exp: Date.now() / 1000 + 7200 })).toString('base64url')}.${slug}`
+const json = (body: unknown, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers })
+const ofType = (type: string) => db.filter((item) => item.type === type)
+const bySku = (code: string) => ofType('skus').find(({ attributes }) => attributes.code === code)!
+
+function matches(item: Stored, filter: string, value: string): boolean {
+  if (filter === 'metadata_jcont') {
+    return Object.entries(JSON.parse(value)).every(([key, expected]) => item.attributes.metadata?.[key] === expected)
+  }
+  if (filter === 'price_list_id_eq') return item.relationships.price_list?.data.id === value
+  const [, field, operator] = /^(.+)_(in|eq)$/.exec(filter)!
+  return (operator === 'in' ? value.split(',') : [value]).includes(item.attributes[field!])
+}
+
+async function fakeFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const url = new URL(String(input))
+  if (url.hostname === 'localhost') return realFetch(input, init)
+  if (url.hostname === 'auth.commercelayer.io') return json({ access_token: jwt() })
+  if (url.hostname === 'api.printful.com') {
+    return json({ result: { sync_product: { id: 7, name: 'Tee' }, sync_variants: variants } })
+  }
+  if (url.pathname === '/oauth/tokeninfo') {
+    const token = new Headers(init?.headers).get('authorization')
+    return token === 'Bearer bad' ? json({}, 401) : json({ permissions: tokenPermissions })
+  }
+
+  const [, , type, id] = url.pathname.split('/')
+  if (!init?.method || init.method === 'GET') {
+    if (id) return json({ data: db.find((item) => item.id === id) })
+    const filters = [...url.searchParams].flatMap(([key, value]) => {
+      const name = /^filter\[q\]\[(.+)\]$/.exec(key)?.[1]
+      return name ? [[name, value] as const] : []
+    })
+    const found = ofType(type!).filter((item) => filters.every(([name, value]) => matches(item, name, value)))
+    const size = Number(url.searchParams.get('page[size]'))
+    const start = (Number(url.searchParams.get('page[number]')) - 1) * size
+    return json({ data: found.slice(start, start + size), meta: { page_count: Math.ceil(found.length / size) } })
+  }
+  if (rateLimitNext) {
+    rateLimitNext = false
+    return json({}, 429, { 'Retry-After': '0.01' })
+  }
+  const { data } = JSON.parse(String(init.body))
+  if (init.method === 'PATCH') {
+    const item = db.find((candidate) => candidate.id === id)!
+    Object.assign(item.attributes, data.attributes)
+    Object.assign(item.relationships, data.relationships)
+    return json({ data: item })
+  }
+  if (type === 'skus' && (bySku(data.attributes.code) || data.attributes.code === refuseCode)) {
+    return json({ errors: [{ detail: 'code is not valid' }] }, 422)
+  }
+  if (type === 'prices') {
+    data.attributes.sku_code = db.find((item) => item.id === data.relationships.sku.data.id)!.attributes.code
+  }
+  const item = { ...data, id: `${type}-${db.length}` }
+  db.push(item)
+  return json({ data: item }, 201)
+}
+
+const variant = (id: number, overrides = {}) => ({
+  id,
+  name: `Tee / ${id}`,
+  sku: `TEE-${id}`,
+  retail_price: '35.50',
+  currency: 'EUR',
+  synced: true,
+  is_ignored: false,
+  ...overrides,
+})
+const existingSku = (code: string, metadata = {}) =>
+  db.push({ id: `existing-${code}`, type: 'skus', attributes: { code, metadata }, relationships: {} })
+
+function setup() {
+  const cl = commerceLayer({ slug: 'demo', clientId: 'id', clientSecret: 'secret' })
+  const products = catalog(cl, printful({ token: 'token' }))
+  return { cl, products }
+}
+
+beforeEach(() => {
+  db = [
+    { id: 'eur', type: 'price_lists', attributes: { name: 'EU', currency_code: 'EUR' }, relationships: {} },
+    { id: 'jpy', type: 'price_lists', attributes: { name: 'JP', currency_code: 'JPY' }, relationships: {} },
+  ]
+  variants = [variant(1), variant(2)]
+  rateLimitNext = false
+  refuseCode = undefined
+  tokenPermissions = { skus: { actions: ['create', 'update'] }, prices: { actions: ['create'] } }
+  mock.method(globalThis, 'fetch', fakeFetch)
+})
+afterEach(() => mock.restoreAll())
+
+test('imports variants as untracked SKUs in the Printful category, with prices', async () => {
+  const result = await setup().products.importProduct(7, 'eur')
+
+  assert.deepEqual(result.errors, [])
+  assert.deepEqual(result.variants.map(({ status, priceStatus }) => [status, priceStatus]), [
+    ['linked', 'set'],
+    ['linked', 'set'],
+  ])
+  const sku = bySku('TEE-1')
+  assert.equal(sku.attributes.do_not_track, true)
+  assert.deepEqual(sku.attributes.metadata, { printful_variant_id: 1, printful_product_id: 7 })
+  assert.equal(sku.relationships.shipping_category?.data.id, ofType('shipping_categories')[0]?.id)
+  assert.equal(ofType('prices')[0]?.attributes.amount_cents, 3550)
+})
+
+test('a second import creates nothing and keeps a price the merchant edited', async () => {
+  const { products } = setup()
+  await products.importProduct(7, 'eur')
+  ofType('prices')[0]!.attributes.amount_cents = 9900
+  const before = structuredClone(db)
+  variants[0]!.retail_price = '50.00'
+
+  await products.importProduct(7, 'eur')
+  assert.deepEqual(db, before)
+})
+
+test('a renamed SKU stays linked', async () => {
+  const { products } = setup()
+  await products.importProduct(7, 'eur')
+  bySku('TEE-1').attributes.code = 'RENAMED'
+
+  const { variants: after } = await products.getProduct(7)
+  assert.deepEqual([after[0]?.status, after[0]?.skuCode], ['linked', 'RENAMED'])
+})
+
+test('an existing SKU is never touched until the merchant links it', async () => {
+  existingSku('TEE-1', { merchant: 'data' })
+  const { products } = setup()
+
+  const imported = await products.importProduct(7, 'eur')
+  assert.deepEqual([imported.variants[0]?.status, imported.variants[0]?.conflict], ['conflict', 'existing_sku'])
+  assert.deepEqual(bySku('TEE-1').attributes.metadata, { merchant: 'data' })
+  assert.deepEqual(ofType('prices').map(({ attributes }) => attributes.sku_code), ['TEE-2'])
+
+  await products.linkVariant(7, 1)
+  assert.deepEqual(bySku('TEE-1').attributes.metadata, {
+    merchant: 'data',
+    printful_variant_id: 1,
+    printful_product_id: 7,
+  })
+  assert.equal(bySku('TEE-1').relationships.shipping_category?.data.id, ofType('shipping_categories')[0]?.id)
+  await assert.rejects(products.linkVariant(7, 2), { status: 409 })
+})
+
+test('conflicts say when a SKU is linked elsewhere or a code is repeated', async () => {
+  existingSku('TEE-1', { printful_variant_id: 99, printful_product_id: 98 })
+  variants.push(variant(3, { sku: 'TEE-2' }))
+
+  const { variants: found } = await setup().products.getProduct(7)
+  assert.deepEqual(found.map(({ conflict }) => conflict), ['linked_elsewhere', undefined, 'duplicate_code'])
+})
+
+test('prices are skipped without a matching currency or a retail price', async () => {
+  variants = [
+    variant(1),
+    variant(2, { currency: 'JPY', retail_price: '3500' }),
+    variant(3, { currency: 'JPY', retail_price: null }),
+  ]
+  const result = await setup().products.importProduct(7, 'jpy')
+
+  assert.deepEqual(result.variants.map(({ priceStatus }) => priceStatus), ['currency_mismatch', 'set', 'no_retail_price'])
+  // The yen has no cents
+  assert.deepEqual(ofType('prices').map(({ attributes }) => attributes.amount_cents), [3500])
+})
+
+test('unavailable variants are skipped and a missing SKU code is generated', async () => {
+  variants = [variant(1, { synced: false }), variant(2, { is_ignored: true }), variant(3, { sku: null })]
+  await setup().products.importProduct(7, 'eur')
+  assert.deepEqual(ofType('skus').map(({ attributes }) => attributes.code), ['PRINTFUL-3'])
+})
+
+test('one refused variant does not stop the others', async () => {
+  refuseCode = 'TEE-1'
+  const { errors } = await setup().products.importProduct(7, 'eur')
+  assert.deepEqual(errors.map(({ variantId }) => variantId), [1])
+  assert.ok(bySku('TEE-2'))
+})
+
+test('products with more than one page of variants import once each, through rate limits', async () => {
+  variants = Array.from({ length: 60 }, (_, i) => variant(i + 1))
+  rateLimitNext = true
+  const { products } = setup()
+  await products.importProduct(7, 'eur')
+  const { errors, variants: after } = await products.importProduct(7, 'eur')
+
+  assert.deepEqual(errors, [])
+  assert.ok(after.every(({ priceStatus }) => priceStatus === 'set'))
+  assert.equal(ofType('skus').length, 60)
+  assert.equal(ofType('prices').length, 60)
+})
+
+test('only a permitted user of the connected organization and mode gets in', async (t) => {
+  const { cl, products } = setup()
+  const server = createServer(createHandler(cl, products)).listen(0)
+  t.after(() => server.close())
+  const call = async (token?: string, path = 'products/7', method = 'GET') => {
+    const url = `http://localhost:${(server.address() as AddressInfo).port}/api/${path}`
+    return (await fetch(url, { method, headers: token ? { Authorization: `Bearer ${token}` } : {} })).status
+  }
+
+  assert.equal(await call(), 401)
+  assert.equal(await call('bad'), 401)
+  assert.equal(await call(jwt('other')), 403)
+  assert.equal(await call(jwt('demo', false)), 403)
+  assert.equal(await call(jwt()), 200)
+  assert.equal(await call(jwt(), 'products/7/import', 'POST'), 400)
+  assert.equal(await call(jwt(), 'nope'), 404)
+
+  // A storefront token is public and can only read
+  tokenPermissions = { skus: { actions: ['read'] }, prices: { actions: ['read'] } }
+  assert.equal(await call(jwt(), 'products/7/import?priceListId=eur', 'POST'), 403)
+  assert.equal(ofType('skus').length, 0)
+})
