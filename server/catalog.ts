@@ -17,6 +17,7 @@ export interface CatalogVariant {
   id: number
   name: string
   skuCode: string
+  imageUrl?: string
   retailPrice: string | null
   currency: string
   status: VariantStatus
@@ -68,6 +69,8 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
         id: variant.id,
         name: variant.name,
         skuCode: code,
+        // The mockup of this variant. The product thumbnail is shared by all colors and can be unreachable.
+        imageUrl: variant.files.find(({ type }) => type === 'preview')?.preview_url ?? undefined,
         retailPrice: variant.retail_price,
         currency: variant.currency,
       }
@@ -150,6 +153,7 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
               {
                 code: variant.skuCode,
                 name: variant.name,
+                image_url: variant.imageUrl,
                 do_not_track: true,
                 metadata: { printful_variant_id: variant.id, printful_product_id: productId },
               },

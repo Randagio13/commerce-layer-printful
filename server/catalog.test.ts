@@ -85,6 +85,10 @@ const variant = (id: number, overrides = {}) => ({
   currency: 'EUR',
   synced: true,
   is_ignored: false,
+  files: [
+    { type: 'default', preview_url: 'https://printful.test/artwork.png' },
+    { type: 'preview', preview_url: `https://printful.test/mockup-${id}.png` },
+  ],
   ...overrides,
 })
 const existingSku = (code: string, metadata = {}) =>
@@ -119,6 +123,7 @@ test('imports variants as untracked SKUs in the Printful category, with prices',
   ])
   const sku = bySku('TEE-1')
   assert.equal(sku.attributes.do_not_track, true)
+  assert.equal(sku.attributes.image_url, 'https://printful.test/mockup-1.png')
   assert.deepEqual(sku.attributes.metadata, { printful_variant_id: 1, printful_product_id: 7 })
   assert.equal(sku.relationships.shipping_category?.data.id, ofType('shipping_categories')[0]?.id)
   assert.equal(ofType('prices')[0]?.attributes.amount_cents, 3550)

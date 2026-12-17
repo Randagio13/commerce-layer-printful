@@ -15,6 +15,7 @@ export interface PrintfulVariant {
   currency: string
   synced: boolean
   is_ignored: boolean
+  files: Array<{ type: string; preview_url: string | null }>
 }
 
 export type Printful = ReturnType<typeof printful>
