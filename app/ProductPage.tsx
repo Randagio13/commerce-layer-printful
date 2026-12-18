@@ -74,25 +74,27 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
 
   const pending = product?.variants.filter(isPending)
 
-  /** One batch per request, so no request makes too many API calls. */
-  async function runImport() {
-    const total = pending?.length ?? 0
+  /** One batch per request, so no request makes too many API calls. With a variant, only that one. */
+  async function runImport(variant?: CatalogVariant) {
+    const total = variant ? 1 : (pending?.length ?? 0)
+    const only = variant ? `&variantId=${variant.id}` : ''
     setImporting(`0 of ${total}`)
     try {
       const failures: ImportResult['errors'] = []
       let after: number | null = 0
       do {
         const { errors, next, ...updated }: ImportResult = await call(
-          `products/${id}/import?priceListId=${priceListId}&after=${after}`,
+          `products/${id}/import?priceListId=${priceListId}&after=${after}${only}`,
           'POST',
         )
         failures.push(...errors)
         after = next
         await mutate(updated, { revalidate: false })
-        setImporting(`${total - updated.variants.filter(isPending).length} of ${total}`)
+        const left = updated.variants.filter((item) => isPending(item) && (!variant || item.id === variant.id))
+        setImporting(`${total - left.length} of ${total}`)
       } while (after)
       setFailed(failures)
-      if (failures.length === 0) toast('Import completed', { type: 'success' })
+      if (failures.length === 0) toast(variant ? `${variant.skuCode} imported` : 'Import completed', { type: 'success' })
     } catch (cause) {
       toast((cause as Error).message, { type: 'error' })
       await mutate()
@@ -136,7 +138,7 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
             ]}
           />
           <Spacer top="6" bottom="14">
-            <Button onClick={runImport} disabled={importing != null || !priceListId || !pending?.length}>
+            <Button onClick={() => runImport()} disabled={importing != null || !priceListId || !pending?.length}>
               {importing
                 ? `Importing ${importing}...`
                 : pending?.length
@@ -180,6 +182,15 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
                     <Text tag="div" size="small" variant="info">
                       {noteFor(variant)}
                     </Text>
+                    {isPending(variant) && (
+                      <Button
+                        variant="link"
+                        disabled={importing != null || !priceListId}
+                        onClick={() => runImport(variant)}
+                      >
+                        {variant.status === 'new' ? 'Import' : 'Import price'}
+                      </Button>
+                    )}
                     {variant.status === 'conflict' && variant.conflict !== 'duplicate_code' && (
                       <Button
                         variant="link"

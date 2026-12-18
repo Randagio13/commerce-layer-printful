@@ -144,11 +144,13 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
     /**
      * Imports the next batch of variants after `after`, in ID order. It creates only what is missing,
      * so running it again after a failure resumes it, and a refused variant is skipped by the next batch.
+     * With `variantId`, only that variant.
      */
-    async importProduct(productId: number, priceListId: string, after = 0): Promise<ImportResult> {
+    async importProduct(productId: number, priceListId: string, after = 0, variantId?: number): Promise<ImportResult> {
       const { variants } = await load(productId, priceListId)
       const pending = variants
-        .filter(({ id, status, priceStatus }) => id > after && (status === 'new' || (status === 'linked' && priceStatus === 'missing')))
+        .filter(({ id }) => id > after && (variantId === undefined || id === variantId))
+        .filter(({ status, priceStatus }) => status === 'new' || (status === 'linked' && priceStatus === 'missing'))
         .sort((a, b) => a.id - b.id)
       const batch = pending.slice(0, IMPORT_BATCH)
       const category = await printfulCategory()
