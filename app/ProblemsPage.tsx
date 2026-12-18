@@ -20,7 +20,8 @@ import { useApi, useGet } from './api.ts'
 const problemBadge = {
   retry: { label: 'Needs a fix', variant: 'warning' },
   dismiss: { label: 'Cancel refused', variant: 'danger' },
-  waiting: { label: 'Waiting for Printful', variant: 'secondary' },
+  // Held: the error says what to do, here or in Printful
+  held: { label: 'On hold', variant: 'secondary' },
 } as const
 
 const PRINTFUL_DASHBOARD = 'https://www.printful.com/dashboard'
@@ -127,7 +128,7 @@ export function ProblemsPage() {
       ) : (
         <SkeletonTemplate isLoading={!problems}>
           {(problems ?? placeholders).map((problem) => {
-            const badge = problemBadge[problem.action ?? 'waiting']
+            const badge = problemBadge[problem.action ?? 'held']
             const shipmentLink = problems && navigateTo({ app: 'shipments', resourceId: problem.shipmentId })
             return (
               <ListItem key={problem.shipmentId}>
