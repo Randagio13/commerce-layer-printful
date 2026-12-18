@@ -9,7 +9,7 @@ import { ApiError } from './request.ts'
 
 const memory = new PGlite()
 const db: Db = memory
-await db.query(schema)
+await memory.exec(schema)
 after(() => memory.close())
 
 interface FakeShipment {
