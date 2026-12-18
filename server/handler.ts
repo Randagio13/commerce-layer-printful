@@ -20,9 +20,12 @@ async function authorize(cl: CommerceLayer, header: string | undefined): Promise
   if (claims.organization.slug !== cl.slug || claims.test !== (await cl.isTest())) {
     throw new HttpError(403, 'This organization or mode is not connected')
   }
-  const can = (resource: string, action: string) => info.permissions?.[resource]?.actions?.includes(action)
-  if (!can('skus', 'create') || !can('skus', 'update') || !can('prices', 'create')) {
-    throw new HttpError(403, 'You need permission to create and update SKUs and prices')
+  const needed = [['skus', 'create'], ['skus', 'update'], ['prices', 'create']] as const
+  const missing = needed
+    .filter(([resource, action]) => !info.permissions?.[resource]?.actions?.includes(action))
+    .map((pair) => pair.join('.'))
+  if (missing.length > 0) {
+    throw new HttpError(403, `You need permission to create and update SKUs and prices (missing: ${missing.join(', ')})`)
   }
 }
 
