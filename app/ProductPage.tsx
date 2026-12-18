@@ -221,11 +221,11 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
           <Spacer top="6">
             <InputSimpleSelect
               id="country"
-              label="Ship to"
+              label="Estimate costs for"
               hint={{
                 text: costsError
                   ? `Costs could not be loaded: ${costsError.message}`
-                  : 'Cost is what Printful charges for one item sent there: production, shipping and tax. Margin is on the retail price, before payment fees.',
+                  : 'Only for cost and margin: what Printful charges to make and send one item there, tax included. The price customers pay in each country comes from its price list in Commerce Layer.',
               }}
               value={country}
               disabled={!countries}
@@ -275,7 +275,7 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
                 <Tr>
                   <Th>Variant</Th>
                   <Th>Retail price</Th>
-                  <Th>Margin</Th>
+                  <Th>{countries?.find(({ code }) => code === country)?.name ?? ''} margin</Th>
                   <Th>Status</Th>
                   <Th>
                     <span className="sr-only">Action</span>
