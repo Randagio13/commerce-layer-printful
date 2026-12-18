@@ -81,6 +81,7 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
   }
   if (type === 'prices') {
     data.attributes.sku_code = db.find((item) => item.id === data.relationships.sku.data.id)!.attributes.code
+    data.attributes.currency_code = db.find((item) => item.id === data.relationships.price_list.data.id)!.attributes.currency_code
   }
   const item = { ...data, id: `${type}-${db.length}` }
   db.push(item)
@@ -118,7 +119,7 @@ beforeEach(() => {
   variants = [variant(1), variant(2)]
   rateLimitNext = false
   refuseCode = undefined
-  tokenPermissions = { skus: { actions: ['create', 'update'] }, prices: { actions: ['create'] } }
+  tokenPermissions = { skus: { actions: ['create', 'update'] }, prices: { actions: ['create', 'update'] } }
   mock.method(globalThis, 'fetch', fakeFetch)
 })
 afterEach(() => mock.restoreAll())
@@ -137,6 +138,8 @@ test('imports variants as untracked SKUs in the Printful category, with prices',
   assert.deepEqual(sku.attributes.metadata, { printful_variant_id: 1, printful_product_id: 7 })
   assert.equal(sku.relationships.shipping_category?.data.id, ofType('shipping_categories')[0]?.id)
   assert.equal(ofType('prices')[0]?.attributes.amount_cents, 3550)
+  // The mark of a price the app keeps in step with Printful
+  assert.deepEqual(ofType('prices')[0]?.attributes.metadata, { printful_product_id: 7, printful_variant_id: 1 })
 })
 
 test('a single variant can be imported on its own', async () => {
@@ -182,15 +185,68 @@ test('a large product is imported in batches of ten, and a refused variant does 
   assert.equal(ofType('prices').length, 12)
 })
 
-test('a second import creates nothing and keeps a price the merchant edited', async () => {
+test('a second import changes nothing while prices match Printful', async () => {
   const { products } = setup()
   await products.importProduct(7, 'eur')
-  ofType('prices')[0]!.attributes.amount_cents = 9900
   const before = structuredClone(db)
-  variants[0]!.retail_price = '50.00'
 
   await products.importProduct(7, 'eur')
   assert.deepEqual(db, before)
+})
+
+test('a price that differs from Printful shows as outdated, and the import brings it in step', async () => {
+  const { products } = setup()
+  await products.importProduct(7, 'eur')
+  const price = ofType('prices')[0]!
+  // Set before this version or by hand: the import takes it over
+  price.attributes.metadata = {}
+  variants[0]!.retail_price = '50.00'
+
+  const product = await products.getProduct(7, 'eur')
+  assert.deepEqual(product.variants.map(({ priceStatus }) => priceStatus), ['outdated', 'set'])
+
+  await products.importProduct(7, 'eur', 0, 1)
+  assert.equal(price.attributes.amount_cents, 5000)
+  assert.deepEqual(price.attributes.metadata, { printful_product_id: 7, printful_variant_id: 1 })
+})
+
+test('a Printful product update changes only the prices the app keeps', async () => {
+  const { products } = setup()
+  await products.importProduct(7, 'eur')
+  db.push({ id: 'wholesale', type: 'price_lists', attributes: { name: 'Wholesale', currency_code: 'EUR' }, relationships: {} })
+  const handSet = {
+    id: 'hand-set',
+    type: 'prices',
+    attributes: { amount_cents: 2000, sku_code: 'TEE-1', currency_code: 'EUR' },
+    relationships: { price_list: { data: { type: 'price_lists', id: 'wholesale' } } },
+  }
+  db.push(handSet)
+  variants[0]!.retail_price = '50.00'
+
+  assert.equal(await products.syncPrices(7), 0)
+  assert.deepEqual(ofType('prices').map(({ id, attributes }) => [id, attributes.amount_cents]), [
+    ['prices-4', 5000],
+    ['prices-6', 3550],
+    ['hand-set', 2000],
+  ])
+  // Another product of the store, never imported: nothing to read or write
+  const before = structuredClone(db)
+  assert.equal(await products.syncPrices(8), 0)
+  assert.deepEqual(db, before)
+})
+
+test('a large product update changes its prices in batches that fit one request', async () => {
+  variants = Array.from({ length: 45 }, (_, index) => variant(index + 1))
+  const { products } = setup()
+  for (let after: number | null = 0; after !== null; ) after = (await products.importProduct(7, 'eur', after)).next
+  for (const item of variants) item.retail_price = '40.00'
+
+  const calls = (globalThis.fetch as unknown as { mock: { callCount(): number } }).mock
+  const before = calls.callCount()
+  assert.equal(await products.syncPrices(7), 15)
+  assert.ok(calls.callCount() - before < 45, `${calls.callCount() - before} external calls in one batch`)
+  assert.equal(await products.syncPrices(7), 0)
+  assert.ok(ofType('prices').every(({ attributes }) => attributes.amount_cents === 4000))
 })
 
 test('a renamed SKU stays linked', async () => {
@@ -350,4 +406,10 @@ test('a Printful webhook syncs the shipment of its order only at the secret addr
   assert.equal(await call('s3cret', event('../skus')), 200)
   assert.equal(await call('s3cret', 'not json'), 400)
   assert.deepEqual(synced, ['shp1'])
+
+  // A retail price changed in Printful reaches the price the app keeps
+  await products.importProduct(7, 'eur')
+  variants[0]!.retail_price = '50.00'
+  assert.equal(await call('s3cret', { type: 'product_updated', data: { sync_product: { id: 7 } } }), 200)
+  assert.equal(ofType('prices')[0]?.attributes.amount_cents, 5000)
 })

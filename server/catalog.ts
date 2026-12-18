@@ -10,8 +10,8 @@ import { ApiError, HttpError } from './request.ts'
  */
 export type VariantStatus = 'new' | 'linked' | 'conflict' | 'unavailable'
 export type ConflictReason = 'existing_sku' | 'linked_elsewhere' | 'duplicate_code'
-/** `missing` is the only status that makes an import write a price. */
-export type PriceStatus = 'set' | 'missing' | 'currency_mismatch' | 'no_retail_price'
+/** `missing` and `outdated` make an import write the Printful retail price. */
+export type PriceStatus = 'set' | 'missing' | 'outdated' | 'currency_mismatch' | 'no_retail_price'
 
 export interface CatalogVariant {
   id: number
@@ -39,8 +39,10 @@ export interface ImportResult extends CatalogProduct {
 
 /** About 20 writes, so a request stays well within the 50 external calls Cloudflare Workers Free allows. */
 const IMPORT_BATCH = 10
+/** One write each: with the reads, about 40 external calls, under the same 50. */
+const PRICE_BATCH = 30
 
-type LoadedVariant = CatalogVariant & { sku?: Resource }
+type LoadedVariant = CatalogVariant & { sku?: Resource; price?: Resource }
 
 const codeOf = (variant: PrintfulVariant) => variant.sku || `PRINTFUL-${variant.id}`
 
@@ -48,6 +50,9 @@ function toCents(amount: string, currency: string): number {
   const digits = new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2
   return Math.round(Number(amount) * 10 ** digits)
 }
+
+/** Marks a price as kept in step with the Printful retail price; others are never overwritten. */
+const priceMark = (productId: number, variantId: number) => ({ printful_product_id: productId, printful_variant_id: variantId })
 
 function chunk<T>(items: T[], size: number): T[][] {
   return Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size))
@@ -96,18 +101,24 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
 
     if (priceListId) {
       const priceList = await cl.fetchOne('price_lists', priceListId)
-      const priced = new Set<string>()
+      const priced = new Map<string, Resource>()
       const linkedCodes = loaded.filter(({ status }) => status === 'linked').map(({ skuCode }) => skuCode)
       for (const some of chunk(linkedCodes, 25)) {
         const prices = await cl.list('prices', { sku_code_in: some.join(','), price_list_id_eq: priceListId })
-        for (const price of prices) priced.add(price.attributes.sku_code)
+        for (const price of prices) priced.set(price.attributes.sku_code, price)
       }
       for (const variant of loaded) {
         if (variant.status !== 'new' && variant.status !== 'linked') continue
-        if (variant.status === 'linked' && priced.has(variant.skuCode)) variant.priceStatus = 'set'
-        else if (!variant.retailPrice) variant.priceStatus = 'no_retail_price'
-        else if (variant.currency !== priceList.attributes.currency_code) variant.priceStatus = 'currency_mismatch'
-        else variant.priceStatus = 'missing'
+        const price = variant.status === 'linked' ? priced.get(variant.skuCode) : undefined
+        if (!variant.retailPrice) variant.priceStatus = price ? 'set' : 'no_retail_price'
+        else if (variant.currency !== priceList.attributes.currency_code) {
+          variant.priceStatus = price ? 'set' : 'currency_mismatch'
+        } else if (!price) variant.priceStatus = 'missing'
+        else {
+          variant.price = price
+          const current = price.attributes.amount_cents === toCents(variant.retailPrice, variant.currency)
+          variant.priceStatus = current ? 'set' : 'outdated'
+        }
       }
     }
     return { product, variants: loaded }
@@ -120,7 +131,7 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
 
   async function getProduct(productId: number, priceListId?: string): Promise<CatalogProduct> {
     const { product, variants } = await load(productId, priceListId)
-    return { id: product.id, name: product.name, variants: variants.map(({ sku, ...variant }) => variant) }
+    return { id: product.id, name: product.name, variants: variants.map(({ sku, price, ...variant }) => variant) }
   }
 
   return {
@@ -159,7 +170,10 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
       const { variants } = await load(productId, priceListId)
       const pending = variants
         .filter(({ id }) => id > after && (variantId === undefined || id === variantId))
-        .filter(({ status, priceStatus }) => status === 'new' || (status === 'linked' && priceStatus === 'missing'))
+        .filter(
+          ({ status, priceStatus }) =>
+            status === 'new' || (status === 'linked' && (priceStatus === 'missing' || priceStatus === 'outdated')),
+        )
         .sort((a, b) => a.id - b.id)
       const batch = pending.slice(0, IMPORT_BATCH)
       const category = await printfulCategory()
@@ -180,9 +194,12 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
               },
               { shipping_category: category },
             ))
+          const amount_cents = toCents(variant.retailPrice!, variant.currency)
+          const metadata = priceMark(productId, variant.id)
           if (variant.priceStatus === 'missing') {
-            const amount_cents = toCents(variant.retailPrice!, variant.currency)
-            await cl.create('prices', { amount_cents }, { sku, price_list: { type: 'price_lists', id: priceListId } })
+            await cl.create('prices', { amount_cents, metadata }, { sku, price_list: { type: 'price_lists', id: priceListId } })
+          } else if (variant.priceStatus === 'outdated') {
+            await cl.update(variant.price!, { amount_cents, metadata: { ...variant.price!.attributes.metadata, ...metadata } })
           }
         } catch (error) {
           // One refused variant must not block the others
@@ -192,6 +209,24 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
       }
       const next = pending.length > IMPORT_BATCH ? batch.at(-1)!.id : null
       return { ...(await getProduct(productId, priceListId)), errors, next }
+    },
+
+    /**
+     * Brings the prices the app keeps for this product in step with the Printful retail prices,
+     * at most one batch per call. Returns how many are still to update: call it again for those.
+     */
+    async syncPrices(productId: number): Promise<number> {
+      const prices = await cl.list('prices', { metadata_jcont: JSON.stringify({ printful_product_id: productId }) })
+      if (prices.length === 0) return 0
+      const { variants } = await pf.getProduct(productId)
+      const outdated = prices.flatMap((price) => {
+        const variant = variants.find(({ id }) => id === Number(price.attributes.metadata?.printful_variant_id))
+        if (!variant?.retail_price || variant.currency !== price.attributes.currency_code) return []
+        const amount_cents = toCents(variant.retail_price, variant.currency)
+        return price.attributes.amount_cents === amount_cents ? [] : [{ price, amount_cents }]
+      })
+      for (const { price, amount_cents } of outdated.slice(0, PRICE_BATCH)) await cl.update(price, { amount_cents })
+      return Math.max(0, outdated.length - PRICE_BATCH)
     },
 
     async linkVariant(productId: number, variantId: number): Promise<void> {

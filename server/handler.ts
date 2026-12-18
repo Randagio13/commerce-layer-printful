@@ -22,7 +22,7 @@ async function authorize(cl: CommerceLayer, header: string | undefined): Promise
   if (claims.organization.slug !== cl.slug || claims.test !== (await cl.isTest())) {
     throw new HttpError(403, 'This organization or mode is not connected')
   }
-  const needed = [['skus', 'create'], ['skus', 'update'], ['prices', 'create']] as const
+  const needed = [['skus', 'create'], ['skus', 'update'], ['prices', 'create'], ['prices', 'update']] as const
   const missing = needed
     .filter(([resource, action]) => !info.permissions?.[resource]?.actions?.includes(action))
     .map((pair) => pair.join('.'))
@@ -81,8 +81,17 @@ export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, s
   /** Unsigned, so a forged call can at most make sync read the shipment and the Printful order again. */
   async function printfulWebhook(secret: string, body: string): Promise<unknown> {
     if (!secrets.printful || !sameSecret(secret, secrets.printful)) throw new HttpError(404, 'Not found')
+    const event = parse(body)
+    if (event?.type === 'product_updated') {
+      const productId = event.data?.sync_product?.id
+      // Not done yet: Printful retries a refused delivery, and the retry updates the next batch
+      if (Number.isInteger(productId) && (await catalog.syncPrices(productId)) > 0) {
+        throw new HttpError(503, 'More prices to update')
+      }
+      return {}
+    }
     // Our orders carry the shipment ID as external_id; others in the store carry none or their own
-    const shipmentId = parse(body)?.data?.order?.external_id
+    const shipmentId = event?.data?.order?.external_id
     if (typeof shipmentId === 'string' && /^\w+$/.test(shipmentId)) await orders.sync(shipmentId)
     return {}
   }
