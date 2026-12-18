@@ -13,3 +13,31 @@ Requires Node 24 or later and pnpm.
 5. `pnpm app:link` prints the address to open. It contains a short-lived access token, so do not share it.
 
 `pnpm test` and `pnpm typecheck` check the code.
+
+## Deploy
+
+Each merchant deploys their own copy. It serves the app and the API from one address, with the settings of `.env.example` as environment variables. Pick one platform. Deploy test and live as separate copies, each with its own Commerce Layer credentials. **A copy with live credentials confirms orders, and Printful charges you.**
+
+Then add the deployed address to your Commerce Layer organization as a custom app.
+
+### Cloudflare Workers
+
+1. `pnpm dlx wrangler login`
+2. `pnpm dlx wrangler secret bulk .env` uploads the settings.
+3. `pnpm dlx wrangler deploy` builds the app and deploys it with the API (`wrangler.jsonc`).
+
+The Free plan allows 10 ms of CPU and 50 external calls per request. Imports and Check now work in batches to stay within it. If requests fail with error 1102 (CPU limit), use the Paid plan.
+
+### Vercel
+
+1. Import the repository in Vercel. `vercel.json` sets the build and the routes.
+2. Add the settings under Settings → Environment Variables, then redeploy.
+
+Every `/api` path goes to the function `api/handler.ts`.
+
+### Netlify
+
+1. Import the repository in Netlify. `netlify.toml` sets the build and the routes.
+2. Add the settings under Site configuration → Environment variables, or run `pnpm --package=netlify-cli dlx netlify env:import .env`, then redeploy.
+
+Every `/api` path goes to the function `netlify/functions/api.ts`.

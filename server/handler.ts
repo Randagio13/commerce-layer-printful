@@ -26,7 +26,13 @@ async function authorize(cl: CommerceLayer, header: string | undefined): Promise
   }
 }
 
-export function createHandler(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
+export interface Reply {
+  status: number
+  body: unknown
+}
+
+/** The API without a transport, so Node and every platform serve the same routes. */
+export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
   async function route(method: string, url: URL): Promise<unknown> {
     const priceListId = url.searchParams.get('priceListId') || undefined
     if (method === 'GET' && url.pathname === '/api/price-lists') return catalog.listPriceLists()
@@ -54,18 +60,33 @@ export function createHandler(cl: CommerceLayer, catalog: Catalog, orders: Order
     throw new HttpError(404, 'Not found')
   }
 
-  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    let status = 200
-    let body: unknown
+  return async (method: string, url: URL, authorization: string | undefined): Promise<Reply> => {
     try {
-      await authorize(cl, req.headers.authorization)
-      body = await route(req.method ?? '', new URL(req.url ?? '/', 'http://localhost'))
+      await authorize(cl, authorization)
+      return { status: 200, body: await route(method, url) }
     } catch (error) {
       if (!(error instanceof HttpError)) console.error(error)
       // A 401 from Printful or from our own credentials must not look like an expired user session
-      status = error instanceof ApiError ? 502 : error instanceof HttpError ? error.status : 500
-      body = { message: error instanceof HttpError ? error.message : 'Unexpected error' }
+      const status = error instanceof ApiError ? 502 : error instanceof HttpError ? error.status : 500
+      return { status, body: { message: error instanceof HttpError ? error.message : 'Unexpected error' } }
     }
+  }
+}
+
+/** For Node's http server. */
+export function createHandler(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
+  const api = createApi(cl, catalog, orders)
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const { status, body } = await api(req.method ?? '', new URL(req.url ?? '/', 'http://localhost'), req.headers.authorization)
     res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
+  }
+}
+
+/** For every platform that speaks the standard `Request → Response`. */
+export function createFetchHandler(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
+  const api = createApi(cl, catalog, orders)
+  return async (request: Request, url = new URL(request.url)): Promise<Response> => {
+    const { status, body } = await api(request.method, url, request.headers.get('authorization') ?? undefined)
+    return Response.json(body, { status })
   }
 }
