@@ -44,7 +44,7 @@ export function createHandler(cl: CommerceLayer, catalog: Catalog, orders: Order
     if (productId && method === 'GET' && !action) return catalog.getProduct(Number(productId), priceListId)
     if (productId && method === 'POST' && action === 'import') {
       if (!priceListId) throw new HttpError(400, 'Select a price list')
-      return catalog.importProduct(Number(productId), priceListId)
+      return catalog.importProduct(Number(productId), priceListId, Number(url.searchParams.get('after') ?? 0))
     }
     const variantId = /^variants\/(\d+)\/link$/.exec(action ?? '')?.[1]
     if (productId && method === 'POST' && variantId) {

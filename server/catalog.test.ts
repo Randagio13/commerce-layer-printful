@@ -130,6 +130,24 @@ test('imports variants as untracked SKUs in the Printful category, with prices',
   assert.equal(ofType('prices')[0]?.attributes.amount_cents, 3550)
 })
 
+test('a large product is imported in batches of ten, and a refused variant does not loop', async () => {
+  variants = Array.from({ length: 13 }, (_, index) => variant(index + 1))
+  refuseCode = 'TEE-3'
+  const { products } = setup()
+
+  const calls = (globalThis.fetch as unknown as { mock: { callCount(): number } }).mock
+  const first = await products.importProduct(7, 'eur')
+  assert.ok(calls.callCount() < 40, `${calls.callCount()} external calls in one batch`)
+  assert.equal(first.next, 10)
+  assert.equal(ofType('skus').length, 9)
+  assert.deepEqual(first.errors.map(({ variantId }) => variantId), [3])
+
+  const last = await products.importProduct(7, 'eur', first.next!)
+  assert.equal(last.next, null)
+  assert.equal(ofType('skus').length, 12)
+  assert.equal(ofType('prices').length, 12)
+})
+
 test('a second import creates nothing and keeps a price the merchant edited', async () => {
   const { products } = setup()
   await products.importProduct(7, 'eur')
@@ -207,8 +225,10 @@ test('products with more than one page of variants import once each, through rat
   variants = Array.from({ length: 60 }, (_, i) => variant(i + 1))
   rateLimitNext = true
   const { products } = setup()
-  await products.importProduct(7, 'eur')
-  const { errors, variants: after } = await products.importProduct(7, 'eur')
+  for (let after: number | null = 0; after !== null; ) after = (await products.importProduct(7, 'eur', after)).next
+  const { errors, variants: after, next } = await products.importProduct(7, 'eur')
+
+  assert.equal(next, null)
 
   assert.deepEqual(errors, [])
   assert.ok(after.every(({ priceStatus }) => priceStatus === 'set'))
