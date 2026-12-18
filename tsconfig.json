@@ -10,9 +10,10 @@
     "noEmit": true,
     "noUncheckedIndexedAccess": true,
     "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
-  "include": ["server", "app", "scripts", "vite.config.ts"]
+  "include": ["server", "app", "scripts", "api", "netlify", "vite.config.ts"]
 }

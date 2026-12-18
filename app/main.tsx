@@ -27,8 +27,8 @@ function App() {
 createApp(
   (props: ClAppProps) => (
     <ErrorBoundary hasContainer>
-      {/* kind must match the type chosen for the custom app in the Dashboard: "SKUs" can also write prices */}
-      <TokenProvider kind="skus" appSlug="printful" devMode={import.meta.env.DEV} {...props}>
+      {/* kind must match the type chosen for the custom app in the Dashboard: "SKUs" cannot create prices, "Generic" can */}
+      <TokenProvider kind="generic" appSlug="printful" devMode={import.meta.env.DEV} {...props}>
         <I18NProvider>
           <App />
         </I18NProvider>

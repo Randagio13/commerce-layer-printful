@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { request } from './request.ts'
 
 export interface Resource {

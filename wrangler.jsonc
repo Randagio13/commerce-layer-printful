@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "commerce-layer-printful",
+  "main": "server/platforms/cloudflare.ts",
+  "compatibility_date": "2026-12-01",
+  // For node:buffer
+  "compatibility_flags": ["nodejs_compat"],
+  "build": { "command": "pnpm build" },
+  "assets": {
+    "directory": "dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  }
+}
