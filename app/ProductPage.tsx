@@ -301,7 +301,7 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
                   <Td className="whitespace-nowrap">
                     {variant.retailPrice ? formatPrice(variant.retailPrice, variant.currency) : '-'}
                   </Td>
-                  <Td className="whitespace-nowrap">
+                  <Td>
                     {(() => {
                       if (!country) return '-'
                       if (!costs) return '…'
@@ -315,10 +315,14 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
                               {margin}%
                             </Text>
                           )}
-                          <Text tag="div" size="small" variant="info">
+                          <Text tag="div" size="small" variant="info" className="whitespace-nowrap">
                             {formatPrice(cost.cost, variant.currency)} cost
-                            {cost.oneTime > 0 && ` + ${formatPrice(cost.oneTime, variant.currency)} once`}
                           </Text>
+                          {cost.oneTime > 0 && (
+                            <Text tag="div" size="small" variant="info" className="whitespace-nowrap">
+                              + {formatPrice(cost.oneTime, variant.currency)} once
+                            </Text>
+                          )}
                         </>
                       )
                     })()}
