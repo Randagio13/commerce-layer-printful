@@ -93,6 +93,14 @@ export function printful({ token, storeId }: { token: string; storeId?: string }
     /** Charges the merchant and starts production. */
     confirmOrder: async (id: number): Promise<PrintfulOrder> => (await call(`/orders/${id}/confirm`, 'POST')).result,
 
+    /** The store has one webhook address; null when none is set. */
+    webhookUrl: async (): Promise<string | null> => (await call('/webhooks')).result?.url ?? null,
+
+    /** Replaces the store's webhook address and events. */
+    setWebhook: async (url: string, types: string[]): Promise<void> => {
+      await call('/webhooks', 'POST', { url, types })
+    },
+
     /** Refused once production has started. */
     cancelOrder: async (id: number): Promise<void> => {
       await call(`/orders/${id}`, 'DELETE')
