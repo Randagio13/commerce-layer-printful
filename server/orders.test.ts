@@ -50,7 +50,8 @@ const cl = {
   fetchOne: async (_: string, id: string) => shipmentResource(id),
   fetchWith: async (_: string, id: string) => {
     const shipment = shipments[id]
-    if (!shipment) throw new ApiError(404, 'not found')
+    // Commerce Layer answers 403, not 404, to an ID made only of digits
+    if (!shipment) throw new ApiError(/^\d+$/.test(id) ? 403 : 404, 'not found')
     const included: Record<string, Resource[]> = {
       shipping_address: [
         {
@@ -444,6 +445,11 @@ test('a missing shipment never cancels the Printful order', async () => {
   delete shipments.s1
   await submissions.sync('s1')
   assert.equal(printfulOrders.get('s1')!.status, 'draft')
+})
+
+test("an order of the Printful store that is not ours is ignored, whatever its external_id", async () => {
+  await submissions.sync('4235234213')
+  await submissions.sync('order-77')
 })
 
 test('creating or updating an order in Printful never confirms it', async (t) => {

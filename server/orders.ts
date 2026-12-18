@@ -161,7 +161,8 @@ export function orders(cl: CommerceLayer, pf: Printful) {
     try {
       return await cl.fetchWith('shipments', shipmentId, include)
     } catch (error) {
-      if (error instanceof ApiError && error.status === 404) return undefined
+      // 403 too: Commerce Layer gives it for an ID made only of digits, like the external_id of an order not ours
+      if (error instanceof ApiError && (error.status === 404 || error.status === 403)) return undefined
       throw error
     }
   }
