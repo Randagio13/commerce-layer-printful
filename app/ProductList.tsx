@@ -16,7 +16,20 @@ export function ProductList() {
   const [, setLocation] = useLocation()
 
   return (
-    <HomePageLayout title="Printful catalog">
+    <HomePageLayout
+      title="Printful catalog"
+      toolbar={{
+        buttons: [
+          {
+            // Always reachable: Check now lives there, even when nothing needs attention
+            label: problems?.length ? `Problems (${problems.length})` : 'Problems',
+            variant: 'secondary',
+            size: 'small',
+            onClick: () => setLocation('/problems'),
+          },
+        ],
+      }}
+    >
       {problems && problems.length > 0 && (
         <Spacer top="14">
           <Alert status="warning">
