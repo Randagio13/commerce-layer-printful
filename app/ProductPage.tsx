@@ -275,7 +275,6 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
                 <Tr>
                   <Th>Variant</Th>
                   <Th>Retail price</Th>
-                  <Th>Cost</Th>
                   <Th>Margin</Th>
                   <Th>Status</Th>
                   <Th>
@@ -303,32 +302,31 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
                     {variant.retailPrice ? formatPrice(variant.retailPrice, variant.currency) : '-'}
                   </Td>
                   <Td className="whitespace-nowrap">
-                    {!country ? '-' : !costs ? '…' : costOf(variant.id)?.cost == null ? (
-                      'Not available'
-                    ) : (
-                      <>
-                        {formatPrice(costOf(variant.id)!.cost!, variant.currency)}
-                        {costOf(variant.id)!.oneTime > 0 && (
-                          <Text tag="div" size="small" variant="info">
-                            + {formatPrice(costOf(variant.id)!.oneTime, variant.currency)} once
-                          </Text>
-                        )}
-                      </>
-                    )}
-                  </Td>
-                  <Td className="whitespace-nowrap">
                     {(() => {
-                      const margin = marginOf(variant.retailPrice, costOf(variant.id)?.cost)
-                      if (margin == null) return '-'
+                      if (!country) return '-'
+                      if (!costs) return '…'
+                      const cost = costOf(variant.id)
+                      if (cost?.cost == null) return 'Not available'
+                      const margin = marginOf(variant.retailPrice, cost.cost)
                       return (
-                        <Text weight="semibold" variant={margin < 0 ? 'danger' : undefined}>
-                          {margin}%
-                        </Text>
+                        <>
+                          {margin != null && (
+                            <Text tag="div" weight="semibold" variant={margin < 0 ? 'danger' : undefined}>
+                              {margin}%
+                            </Text>
+                          )}
+                          <Text tag="div" size="small" variant="info">
+                            {formatPrice(cost.cost, variant.currency)} cost
+                            {cost.oneTime > 0 && ` + ${formatPrice(cost.oneTime, variant.currency)} once`}
+                          </Text>
+                        </>
                       )
                     })()}
                   </Td>
                   <Td>
-                    <Badge variant={statusBadge[variant.status].variant}>{statusBadge[variant.status].label}</Badge>
+                    <div className="whitespace-nowrap">
+                      <Badge variant={statusBadge[variant.status].variant}>{statusBadge[variant.status].label}</Badge>
+                    </div>
                     <Text tag="div" size="small" variant="info">
                       {noteFor(variant)}
                     </Text>
