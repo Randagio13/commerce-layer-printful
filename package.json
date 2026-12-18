@@ -12,6 +12,7 @@
     "server": "node --env-file=.env --watch server/index.ts",
     "app": "vite",
     "app:link": "node --env-file=.env scripts/dev-link.ts",
+    "webhooks": "node --env-file=.env scripts/webhooks.ts",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "node --test"

@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Catalog } from './catalog.ts'
 import { type CommerceLayer, readClaims } from './commerceLayer.ts'
@@ -29,13 +30,36 @@ async function authorize(cl: CommerceLayer, header: string | undefined): Promise
   }
 }
 
+/** Commerce Layer signs the raw body with each webhook's shared secret (HMAC-SHA256, base64). */
+async function signedBy(secrets: string[], body: string, signature: string | undefined): Promise<boolean> {
+  if (!signature) return false
+  const data = new TextEncoder().encode(body)
+  for (const secret of secrets) {
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, [
+      'verify',
+    ])
+    if (await crypto.subtle.verify('HMAC', key, Buffer.from(signature, 'base64'), data)) return true
+  }
+  return false
+}
+
 export interface Reply {
   status: number
   body: unknown
 }
 
 /** The API without a transport, so Node and every platform serve the same routes. */
-export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
+export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, webhookSecrets: string[] = []) {
+  /** The payload is only a hint: sync reads the shipment again and acts on its current status, whatever the topic. */
+  async function webhook(body: string, signature: string | undefined): Promise<unknown> {
+    if (!(await signedBy(webhookSecrets, body, signature))) throw new HttpError(401, 'Invalid signature')
+    const id = JSON.parse(body)?.data?.id
+    if (typeof id !== 'string') throw new HttpError(400, 'Not a shipment')
+    await orders.sync(id)
+    return {}
+  }
+
+
   async function route(method: string, url: URL): Promise<unknown> {
     const priceListId = url.searchParams.get('priceListId') || undefined
     if (method === 'GET' && url.pathname === '/api/price-lists') return catalog.listPriceLists()
@@ -63,9 +87,18 @@ export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
     throw new HttpError(404, 'Not found')
   }
 
-  return async (method: string, url: URL, authorization: string | undefined): Promise<Reply> => {
+  return async (
+    method: string,
+    url: URL,
+    header: (name: string) => string | undefined,
+    readBody: () => Promise<string>,
+  ): Promise<Reply> => {
     try {
-      await authorize(cl, authorization)
+      // Webhooks: a non-2xx answer makes Commerce Layer retry, so temporary errors fall through to 5xx below
+      if (method === 'POST' && url.pathname === '/api/webhooks/commercelayer') {
+        return { status: 200, body: await webhook(await readBody(), header('x-commercelayer-signature')) }
+      }
+      await authorize(cl, header('authorization'))
       return { status: 200, body: await route(method, url) }
     } catch (error) {
       if (!(error instanceof HttpError)) console.error(error)
@@ -77,19 +110,26 @@ export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
 }
 
 /** For Node's http server. */
-export function createHandler(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
-  const api = createApi(cl, catalog, orders)
+export function createHandler(...parts: Parameters<typeof createApi>) {
+  const api = createApi(...parts)
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const { status, body } = await api(req.method ?? '', new URL(req.url ?? '/', 'http://localhost'), req.headers.authorization)
+    const readBody = async () => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      return Buffer.concat(chunks).toString('utf8')
+    }
+    const header = (name: string) => [req.headers[name]].flat()[0]
+    const { status, body } = await api(req.method ?? '', new URL(req.url ?? '/', 'http://localhost'), header, readBody)
     res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
   }
 }
 
 /** For every platform that speaks the standard `Request → Response`. */
-export function createFetchHandler(cl: CommerceLayer, catalog: Catalog, orders: Orders) {
-  const api = createApi(cl, catalog, orders)
+export function createFetchHandler(...parts: Parameters<typeof createApi>) {
+  const api = createApi(...parts)
   return async (request: Request, url = new URL(request.url)): Promise<Response> => {
-    const { status, body } = await api(request.method, url, request.headers.get('authorization') ?? undefined)
+    const header = (name: string) => request.headers.get(name) ?? undefined
+    const { status, body } = await api(request.method, url, header, () => request.text())
     return Response.json(body, { status })
   }
 }

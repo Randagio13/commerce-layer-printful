@@ -20,6 +20,8 @@ Each merchant deploys their own copy. It serves the app and the API from one add
 
 Then add the deployed address to your Commerce Layer organization as a custom app of type **Generic**: an SKUs app cannot create prices. The type cannot be changed later, and any other type is refused with "Invalid token" in the browser console.
 
+Last, `pnpm webhooks https://your-deployment-address` creates the Commerce Layer webhooks for paid and cancelled shipments, so they reach Printful at once. It prints `CL_WEBHOOK_SECRETS=...`: add it to the settings and redeploy. Running it again creates nothing new and prints the same line. A shipment whose webhook keeps failing is still caught by **Check now**.
+
 ### Cloudflare Workers
 
 1. `pnpm dlx wrangler login`
