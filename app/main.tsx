@@ -7,12 +7,19 @@ import { ProductPage } from './ProductPage.tsx'
 import '@commercelayer/app-elements/vendor.css'
 import '@commercelayer/app-elements/style.css'
 
+const PRICE_LIST_KEY = 'printful:priceListId'
+
 function App() {
-  const [priceListId, setPriceListId] = useState('')
+  // Remembered across visits: a merchant usually imports into the same price list
+  const [priceListId, setPriceListId] = useState(() => localStorage.getItem(PRICE_LIST_KEY) ?? '')
+  const choosePriceList = (id: string) => {
+    localStorage.setItem(PRICE_LIST_KEY, id)
+    setPriceListId(id)
+  }
   return (
     <Switch>
       <Route path="/products/:id">
-        {({ id }) => <ProductPage key={id} id={id} priceListId={priceListId} onPriceListChange={setPriceListId} />}
+        {({ id }) => <ProductPage key={id} id={id} savedPriceListId={priceListId} onPriceListChange={choosePriceList} />}
       </Route>
       <Route path="/problems">
         <ProblemsPage />

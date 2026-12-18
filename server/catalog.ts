@@ -135,13 +135,22 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
   }
 
   return {
-    listProducts: async () =>
-      (await pf.listProducts()).map(({ id, name, variants, thumbnail_url }) => ({
+    /** With the number of variants already imported, from one list of the Printful SKUs. */
+    async listProducts() {
+      const [products, skus] = await Promise.all([
+        pf.listProducts(),
+        cl.list('skus', { shipping_category_code_eq: 'printful' }),
+      ])
+      const imported = (productId: number) =>
+        skus.filter(({ attributes }) => Number(attributes.metadata?.printful_product_id) === productId).length
+      return products.map(({ id, name, variants, thumbnail_url }) => ({
         id,
         name,
         variants,
+        imported: imported(id),
         thumbnailUrl: thumbnail_url,
-      })),
+      }))
+    },
 
     listPriceLists: async () =>
       (await cl.list('price_lists')).map(({ id, attributes }) => ({
