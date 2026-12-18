@@ -1,5 +1,5 @@
 import type { CommerceLayer, Resource } from './commerceLayer.ts'
-import type { Printful, PrintfulVariant } from './printful.ts'
+import type { Printful, PrintfulCosts, PrintfulVariant } from './printful.ts'
 import { ApiError, HttpError } from './request.ts'
 
 /**
@@ -23,6 +23,13 @@ export interface CatalogVariant {
   status: VariantStatus
   conflict?: ConflictReason
   priceStatus?: PriceStatus
+}
+
+/** In the Printful store currency; null when Printful could not estimate it. */
+export interface VariantCost {
+  variantId: number
+  cost: number | null
+  oneTime: number
 }
 
 export interface CatalogProduct {
@@ -227,6 +234,45 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
       })
       for (const { price, amount_cents } of outdated.slice(0, PRICE_BATCH)) await cl.update(price, { amount_cents })
       return Math.max(0, outdated.length - PRICE_BATCH)
+    },
+
+    /** Countries Printful can estimate without a state and ZIP code. */
+    async listCountries() {
+      // shortcut: US, CA, AU, BR and JP need a matching state and ZIP code; add them with a real address per state
+      return (await pf.countries()).filter(({ states }) => !states).map(({ code, name }) => ({ code, name }))
+    },
+
+    /**
+     * What Printful charges for one item of each variant sent to the country: production, shipping and tax.
+     * Variants with the same catalog price and print files cost the same, so each group costs one estimate.
+     */
+    async getCosts(productId: number, countryCode: string): Promise<VariantCost[]> {
+      const { variants } = await pf.getProduct(productId)
+      const catalogIds = [...new Set(variants.map(({ product }) => product.product_id))]
+      const prices = new Map(
+        (await Promise.all(catalogIds.map((id) => pf.catalogPrices(id)))).flatMap((byVariant) => [...byVariant]),
+      )
+      const keyOf = (variant: PrintfulVariant) =>
+        `${prices.get(variant.variant_id)}|${variant.files.map(({ type }) => type).sort().join(',')}`
+      const groups = new Map<string, Promise<PrintfulCosts | null>>()
+      for (const variant of variants) {
+        const key = keyOf(variant)
+        if (!groups.has(key)) {
+          // A variant Printful cannot send there must not hide the cost of the others
+          groups.set(key, pf.estimateCosts(countryCode, variant.id).catch(() => null))
+        }
+      }
+      return Promise.all(
+        variants.map(async ({ id }, index) => {
+          const costs = await groups.get(keyOf(variants[index]!))!
+          if (!costs) return { variantId: id, cost: null, oneTime: 0 }
+          // The total taxes the one-time digitization too: move its share of the tax with it
+          const taxes = costs.vat + costs.tax
+          const oneTime = costs.digitization * (1 + taxes / (costs.total - taxes))
+          const cents = (amount: number) => Math.round(amount * 100) / 100
+          return { variantId: id, cost: cents(costs.total - oneTime), oneTime: cents(oneTime) }
+        }),
+      )
     },
 
     async linkVariant(productId: number, variantId: number): Promise<void> {

@@ -19,7 +19,7 @@ import {
 } from '@commercelayer/app-elements'
 import { useState } from 'react'
 import { useLocation } from 'wouter'
-import type { CatalogProduct, CatalogVariant, ImportResult } from '../server/catalog.ts'
+import type { CatalogProduct, CatalogVariant, ImportResult, VariantCost } from '../server/catalog.ts'
 import { useApi, useGet } from './api.ts'
 
 interface PriceList {
@@ -68,8 +68,18 @@ interface Props {
 const PRINTFUL_DASHBOARD = 'https://www.printful.com/dashboard'
 
 /** In the merchant's locale, like the rest of the Dashboard. */
-const formatPrice = (amount: string, currency: string) =>
+const formatPrice = (amount: string | number, currency: string) =>
   new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(Number(amount))
+
+const COUNTRY_KEY = 'printful:country'
+/** The last country chosen, else the region of the browser language, such as IT for it-IT. */
+const initialCountry = () => localStorage.getItem(COUNTRY_KEY) ?? new Intl.Locale(navigator.language).maximize().region ?? ''
+
+/** Share of the retail price left after what Printful charges, before payment fees. */
+function marginOf(retailPrice: string | null, cost: number | null | undefined): number | null {
+  if (!retailPrice || cost == null || Number(retailPrice) <= 0) return null
+  return Math.round(((Number(retailPrice) - cost) / Number(retailPrice)) * 100)
+}
 
 const isOutdated = ({ status, priceStatus }: CatalogVariant) => status === 'linked' && priceStatus === 'outdated'
 
@@ -99,6 +109,11 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
   const [, setLocation] = useLocation()
   const { data: priceLists, error: priceListsError, mutate: reloadPriceLists } = useGet<PriceList[]>('price-lists')
   const priceListId = priceLists?.some((list) => list.id === savedPriceListId) ? savedPriceListId : ''
+  const { data: countries } = useGet<Array<{ code: string; name: string }>>('countries')
+  const [savedCountry, setSavedCountry] = useState(initialCountry)
+  const country = countries?.some(({ code }) => code === savedCountry) ? savedCountry : ''
+  const { data: costs, error: costsError } = useGet<VariantCost[]>(country ? `products/${id}/costs?country=${country}` : null)
+  const costOf = (variantId: number) => costs?.find((cost) => cost.variantId === variantId)
   // Waits for the price lists, so a deleted saved one is never asked for
   const { data: product, error, mutate } = useGet<CatalogProduct>(
     priceLists ? `products/${id}?priceListId=${priceListId}` : null,
@@ -203,6 +218,27 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
               ...priceLists.map(({ id, name, currency }) => ({ value: id, label: `${name} (${currency})` })),
             ]}
           />
+          <Spacer top="6">
+            <InputSimpleSelect
+              id="country"
+              label="Ship to"
+              hint={{
+                text: costsError
+                  ? `Costs could not be loaded: ${costsError.message}`
+                  : 'Cost is what Printful charges for one item sent there: production, shipping and tax. Margin is on the retail price, before payment fees.',
+              }}
+              value={country}
+              disabled={!countries}
+              onChange={(event) => {
+                localStorage.setItem(COUNTRY_KEY, event.currentTarget.value)
+                setSavedCountry(event.currentTarget.value)
+              }}
+              options={[
+                { value: '', label: countries ? 'Select a country' : 'Loading countries…' },
+                ...(countries ?? []).map(({ code, name }) => ({ value: code, label: name })),
+              ]}
+            />
+          </Spacer>
           <Spacer top="6" bottom="14">
             <Button onClick={() => runImport()} disabled={importing != null || !priceListId || !pending?.length}>
               {importing
@@ -239,6 +275,7 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
                 <Tr>
                   <Th>Variant</Th>
                   <Th>Retail price</Th>
+                  <Th>Margin</Th>
                   <Th>Status</Th>
                   <Th>
                     <span className="sr-only">Action</span>
@@ -265,7 +302,35 @@ export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) 
                     {variant.retailPrice ? formatPrice(variant.retailPrice, variant.currency) : '-'}
                   </Td>
                   <Td>
-                    <Badge variant={statusBadge[variant.status].variant}>{statusBadge[variant.status].label}</Badge>
+                    {(() => {
+                      if (!country) return '-'
+                      if (!costs) return '…'
+                      const cost = costOf(variant.id)
+                      if (cost?.cost == null) return 'Not available'
+                      const margin = marginOf(variant.retailPrice, cost.cost)
+                      return (
+                        <>
+                          {margin != null && (
+                            <Text tag="div" weight="semibold" variant={margin < 0 ? 'danger' : undefined}>
+                              {margin}%
+                            </Text>
+                          )}
+                          <Text tag="div" size="small" variant="info" className="whitespace-nowrap">
+                            {formatPrice(cost.cost, variant.currency)} cost
+                          </Text>
+                          {cost.oneTime > 0 && (
+                            <Text tag="div" size="small" variant="info" className="whitespace-nowrap">
+                              + {formatPrice(cost.oneTime, variant.currency)} once
+                            </Text>
+                          )}
+                        </>
+                      )
+                    })()}
+                  </Td>
+                  <Td>
+                    <div className="whitespace-nowrap">
+                      <Badge variant={statusBadge[variant.status].variant}>{statusBadge[variant.status].label}</Badge>
+                    </div>
                     <Text tag="div" size="small" variant="info">
                       {noteFor(variant)}
                     </Text>

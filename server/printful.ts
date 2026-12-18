@@ -16,6 +16,18 @@ export interface PrintfulVariant {
   synced: boolean
   is_ignored: boolean
   files: Array<{ type: string; preview_url: string | null }>
+  /** The Printful catalog variant it is made from. */
+  variant_id: number
+  product: { product_id: number }
+}
+
+export interface PrintfulCosts {
+  subtotal: number
+  shipping: number
+  digitization: number
+  vat: number
+  tax: number
+  total: number
 }
 
 export interface PrintfulOrderInput {
@@ -67,6 +79,24 @@ export function printful({ token, storeId }: { token: string; storeId?: string }
         total = paging.total
       }
       return products
+    },
+
+    async countries(): Promise<Array<{ code: string; name: string; states: unknown[] | null }>> {
+      return (await call('/countries')).result
+    },
+
+    /** Base price of each variant of a catalog product, by catalog variant ID. */
+    async catalogPrices(catalogProductId: number): Promise<Map<number, string>> {
+      const { result } = await call(`/products/${catalogProductId}`)
+      return new Map(result.variants.map(({ id, price }: { id: number; price: string }) => [id, price]))
+    },
+
+    /** What Printful would charge for one item sent to the country. Creates no order. */
+    async estimateCosts(countryCode: string, syncVariantId: number): Promise<PrintfulCosts> {
+      // An estimate needs an address; any one gives the costs of its country
+      const recipient = { country_code: countryCode, address1: 'Address', city: 'City' }
+      const items = [{ sync_variant_id: syncVariantId, quantity: 1 }]
+      return (await call('/orders/estimate-costs', 'POST', { recipient, items })).result.costs
     },
 
     async getProduct(id: number): Promise<{ product: PrintfulProduct; variants: PrintfulVariant[] }> {
