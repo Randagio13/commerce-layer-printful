@@ -18,7 +18,7 @@ Requires Node 24 or later and pnpm.
 
 Each merchant deploys their own copy. It serves the app and the API from one address, with the settings of `.env.example` as environment variables. Pick one platform. Deploy test and live as separate copies, each with its own Commerce Layer credentials. **A copy with live credentials confirms orders, and Printful charges you.**
 
-Then add the deployed address to your Commerce Layer organization as a custom app.
+Then add the deployed address to your Commerce Layer organization as a custom app of type **SKUs**, so its token can also write prices. The type cannot be changed later, and any other type is refused with "Invalid token" in the browser console.
 
 ### Cloudflare Workers
 
