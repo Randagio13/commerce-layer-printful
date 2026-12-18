@@ -131,6 +131,16 @@ test('imports variants as untracked SKUs in the Printful category, with prices',
   assert.equal(ofType('prices')[0]?.attributes.amount_cents, 3550)
 })
 
+test('a single variant can be imported on its own', async () => {
+  const result = await setup().products.importProduct(7, 'eur', 0, 2)
+
+  assert.deepEqual(result.errors, [])
+  assert.equal(result.next, null)
+  assert.deepEqual(result.variants.map(({ status }) => status), ['new', 'linked'])
+  assert.deepEqual(ofType('skus').map(({ attributes }) => attributes.code), ['TEE-2'])
+  assert.equal(ofType('prices').length, 1)
+})
+
 test('a large product is imported in batches of ten, and a refused variant does not loop', async () => {
   variants = Array.from({ length: 13 }, (_, index) => variant(index + 1))
   refuseCode = 'TEE-3'
