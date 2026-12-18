@@ -50,6 +50,8 @@ const priceNote = {
 function noteFor({ status, conflict, priceStatus }: CatalogVariant): string {
   if (status === 'unavailable') return 'Ignored or not set up in Printful.'
   if (conflict) return conflictNote[conflict]
+  // A new SKU always comes with its price: say it only when it is news
+  if (status === 'new' && priceStatus === 'missing') return ''
   return priceStatus ? priceNote[priceStatus] : ''
 }
 
