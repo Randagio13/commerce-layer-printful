@@ -270,13 +270,16 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
   }
 
   // shortcut: two requests per open order at every check, move to Printful webhooks when there are hundreds
-  async function syncOpen(): Promise<void> {
+  async function syncOpen(deadline: number): Promise<void> {
+    // Least recently updated first, so a run cut short by its deadline does not always skip the same ones
     const { rows } = await db.query(
       `select shipment_id, status from submissions
-       where organization = $1 and test = $2 and status in ('submitted', 'held', 'failed')`,
+       where organization = $1 and test = $2 and status in ('submitted', 'held', 'failed')
+       order by updated_at`,
       await key(),
     )
     for (const { shipment_id, status } of rows) {
+      if (Date.now() >= deadline) return
       await sync(shipment_id, status).catch((error) =>
         console.error(`Shipment ${shipment_id} was not updated: ${safeMessage(error)}`),
       )
@@ -311,8 +314,10 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
     }
   }
 
-  async function processDue(): Promise<void> {
-    for (let row = await claim(); row; row = await claim()) {
+  async function processDue(deadline = Infinity): Promise<void> {
+    while (Date.now() < deadline) {
+      const row = await claim()
+      if (!row) return
       const { shipment_id, attempts } = row
       await submit(shipment_id, attempts).catch((error) =>
         console.error(`Shipment ${shipment_id} was not processed: ${safeMessage(error)}`),
@@ -321,10 +326,11 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
   }
 
   return {
-    async run(): Promise<void> {
+    /** Stops starting new work at the deadline; whatever is left waits for the next run. */
+    async run(deadline = Infinity): Promise<void> {
       await discover()
-      await processDue()
-      await syncOpen()
+      await processDue(deadline)
+      await syncOpen(deadline)
     },
 
     async listProblems(): Promise<Problem[]> {

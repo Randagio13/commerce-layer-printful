@@ -395,6 +395,17 @@ test('a shipment the merchant put on hold is never released', async () => {
   assert.deepEqual(await submissions.listProblems(), [])
 })
 
+test('a run past its deadline starts no new work', async () => {
+  await submissions.run(Date.now() - 1)
+  assert.equal(printfulOrders.size, 0)
+  assert.equal((await rows())[0].attempts, 0)
+
+  await submissions.run()
+  printfulOrders.get('s1')!.status = 'onhold'
+  await submissions.run(Date.now() - 1)
+  assert.equal(shipments.s1!.status, 'picking')
+})
+
 test('a missing shipment never cancels the Printful order', async () => {
   await submissions.run()
   delete shipments.s1

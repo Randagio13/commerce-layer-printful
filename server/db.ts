@@ -11,6 +11,7 @@ export interface Db {
  * `closed` is final: shipped, canceled, or a refused cancellation the merchant dismissed.
  *
  * The status check is rewritten at every start, so a table created by an older version accepts new statuses.
+ * Row level security without policies hides the table from the Supabase Data API; its owner still has access.
  */
 // shortcut: rewrites the status check at every start, add numbered migrations when columns change
 export const schema = `
@@ -29,7 +30,8 @@ export const schema = `
   );
   alter table submissions drop constraint if exists submissions_status_check;
   alter table submissions add constraint submissions_status_check
-    check (status in ('pending', 'submitted', 'failed', 'held', 'cancel_refused', 'closed'))`
+    check (status in ('pending', 'submitted', 'failed', 'held', 'cancel_refused', 'closed'));
+  alter table submissions enable row level security`
 
 export async function connect(connectionString: string): Promise<Db> {
   const pool = new pg.Pool({ connectionString })

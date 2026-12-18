@@ -1,24 +1,7 @@
 import { createServer } from 'node:http'
-import { catalog } from './catalog.ts'
-import { commerceLayer } from './commerceLayer.ts'
-import { connect } from './db.ts'
-import { createHandler } from './handler.ts'
-import { orders } from './orders.ts'
-import { printful } from './printful.ts'
+import { service } from './service.ts'
 
-function env(name: string): string {
-  const value = process.env[name]
-  if (!value) throw new Error(`Missing ${name} in .env`)
-  return value
-}
-
-// shortcut: one merchant connected through .env, load connections from Postgres when adding the setup screen
-const slug = env('CL_SLUG')
-if (!/^[a-z0-9-]+$/i.test(slug)) throw new Error('CL_SLUG must be only the slug, e.g. "my-org"')
-const cl = commerceLayer({ slug, clientId: env('CL_CLIENT_ID'), clientSecret: env('CL_CLIENT_SECRET') })
-const pf = printful({ token: env('PRINTFUL_TOKEN'), storeId: process.env.PRINTFUL_STORE_ID })
-
-const submissions = orders(await connect(env('DATABASE_URL')), cl, pf)
+const { submissions, api } = await service((name) => process.env[name])
 
 // Waits for the end of each run, so two never overlap
 async function checkShipments(): Promise<void> {
@@ -28,4 +11,7 @@ async function checkShipments(): Promise<void> {
 checkShipments()
 
 const port = Number(process.env.PORT ?? 4010)
-createServer(createHandler(cl, catalog(cl, pf), submissions)).listen(port, () => console.log(`API on http://localhost:${port}`))
+createServer(async (req, res) => {
+  const { status, body } = await api(req.method ?? '', new URL(req.url ?? '/', 'http://localhost'), req.headers.authorization)
+  res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
+}).listen(port, () => console.log(`API on http://localhost:${port}`))
