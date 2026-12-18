@@ -15,6 +15,7 @@ export function service(setting: (name: string) => string | undefined) {
   if (!/^[a-z0-9-]+$/i.test(slug)) throw new Error('CL_SLUG must be only the slug, e.g. "my-org"')
   const cl = commerceLayer({ slug, clientId: required('CL_CLIENT_ID'), clientSecret: required('CL_CLIENT_SECRET') })
   const pf = printful({ token: required('PRINTFUL_TOKEN'), storeId: setting('PRINTFUL_STORE_ID') })
-  const parts = [cl, catalog(cl, pf), orders(cl, pf)] as const
+  const webhookSecrets = (setting('CL_WEBHOOK_SECRETS') ?? '').split(',').filter(Boolean)
+  const parts = [cl, catalog(cl, pf), orders(cl, pf), webhookSecrets] as const
   return { node: createHandler(...parts), fetch: createFetchHandler(...parts) }
 }

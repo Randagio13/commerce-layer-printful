@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, mock, test } from 'node:test'
@@ -257,4 +258,39 @@ test('only a permitted user of the connected organization and mode gets in', asy
   tokenPermissions = { skus: { actions: ['read'] }, prices: { actions: ['read'] } }
   assert.equal(await call(jwt(), 'products/7/import?priceListId=eur', 'POST'), 403)
   assert.equal(ofType('skus').length, 0)
+})
+
+test('a Commerce Layer webhook syncs its shipment only when signed with a known secret', async (t) => {
+  const { cl, products } = setup()
+  const synced: string[] = []
+  let failNext = false
+  const orders = {
+    sync: async (id: string) => {
+      if (failNext) throw new Error('Printful is down')
+      synced.push(id)
+    },
+  } as unknown as Orders
+  const server = createServer(createHandler(cl, products, orders, ['old', 'secret'])).listen(0)
+  t.after(() => server.close())
+  const body = JSON.stringify({ data: { id: 'shp1', type: 'shipments', attributes: { status: 'picking' } } })
+  const sign = (secret: string, text = body) => createHmac('sha256', secret).update(text).digest('base64')
+  const call = async (signature?: string, text = body) => {
+    const url = `http://localhost:${(server.address() as AddressInfo).port}/api/webhooks/commercelayer`
+    const headers = signature ? { 'X-CommerceLayer-Signature': signature } : undefined
+    return (await fetch(url, { method: 'POST', headers, body: text })).status
+  }
+
+  assert.equal(await call(), 401)
+  assert.equal(await call(sign('wrong')), 401)
+  assert.equal(await call(sign('secret'), body.replace('shp1', 'shp2')), 401)
+  assert.deepEqual(synced, [])
+
+  assert.equal(await call(sign('secret')), 200)
+  assert.equal(await call(sign('old')), 200)
+  assert.deepEqual(synced, ['shp1', 'shp1'])
+
+  assert.equal(await call(sign('secret', '{}'), '{}'), 400)
+  // A temporary failure answers 5xx, so Commerce Layer retries
+  failNext = true
+  assert.equal(await call(sign('secret')), 500)
 })
