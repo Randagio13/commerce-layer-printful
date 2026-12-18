@@ -1,9 +1,25 @@
 import type { CommerceLayer, Resource, WithRelated } from './commerceLayer.ts'
-import type { Db } from './db.ts'
 import type { Printful, PrintfulOrder, PrintfulOrderInput, PrintfulPackage } from './printful.ts'
 import { ApiError, HttpError } from './request.ts'
 
-const MAX_ATTEMPTS = 5
+/** Kept in the shipment metadata, which is the only state the service has. */
+export interface PrintfulState {
+  /** Missing until the first attempt. `closed` is final: shipped, or a cancellation that is settled. */
+  printful_status?: 'submitted' | 'failed' | 'held' | 'cancel_refused' | 'closed'
+  printful_order_id?: number
+  /** What the merchant must know, without customer data. */
+  printful_error?: string | null
+  /** Set whenever there is an error, so problems can be listed with one filter. */
+  printful_problem?: boolean
+}
+
+export interface CheckResult {
+  /** Pass it back to check the next batch; null when every open shipment was checked. */
+  next: string | null
+  errors: Array<{ shipmentId: string; message: string }>
+}
+
+const BATCH = 5
 
 /** The merchant has to fix something, so trying again would not help. */
 class SubmissionError extends Error {}
@@ -107,37 +123,13 @@ function safeMessage(error: unknown, recipient: PrintfulOrderInput['recipient'] 
     .reduce<string>((message, value) => message.replaceAll(value!, '***'), error.message)
 }
 
-export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
-  const key = async () => [cl.slug, await cl.isTest()]
-
-  /** Queues the Printful shipments in picking. A failed one found here was resumed by the merchant. */
-  async function discover(): Promise<void> {
-    const shipments = await cl.list('shipments', { shipping_category_code_eq: 'printful', status_eq: 'picking' })
-    for (const { id, attributes } of shipments) {
-      await db.query(
-        `insert into submissions (organization, test, shipment_id, shipment_number) values ($1, $2, $3, $4)
-         on conflict (organization, test, shipment_id) do update
-           set status = 'pending', attempts = 0, next_attempt_at = now(), error = null, updated_at = now()
-           where submissions.status = 'failed'`,
-        [...(await key()), id, attributes.number],
-      )
-    }
-  }
-
-  /** Takes one due row. Moving `next_attempt_at` forward is both the retry delay and a lease if we crash. */
-  async function claim(): Promise<{ shipment_id: string; attempts: number } | undefined> {
-    const { rows } = await db.query(
-      `update submissions
-       set attempts = attempts + 1, next_attempt_at = now() + interval '5 minutes' * power(2, attempts), updated_at = now()
-       where (organization, test, shipment_id) = (
-         select organization, test, shipment_id from submissions
-         where organization = $1 and test = $2 and status = 'pending' and next_attempt_at <= now()
-         order by next_attempt_at limit 1 for update skip locked
-       )
-       returning shipment_id, attempts`,
-      await key(),
-    )
-    return rows[0]
+export function orders(cl: CommerceLayer, pf: Printful) {
+  /** Writes the state, with an optional trigger in the same request so they cannot drift apart. */
+  async function record(shipment: Resource, state: PrintfulState, trigger: Record<string, true> = {}): Promise<void> {
+    const metadata = { ...shipment.attributes.metadata, ...state }
+    metadata.printful_problem = metadata.printful_error != null
+    shipment.attributes.metadata = metadata
+    await cl.update(shipment, { metadata, ...trigger })
   }
 
   async function sendToPrintful(order: PrintfulOrderInput): Promise<number> {
@@ -146,22 +138,22 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
     // Already confirmed by an earlier attempt
     if (existing && existing.status !== 'draft' && existing.status !== 'failed') return existing.id
 
-    const draft = existing ? await pf.updateOrder(existing.id, order) : await pf.createOrder(order)
+    const draft = existing
+      ? await pf.updateOrder(existing.id, order)
+      : // A retried webhook can race this call: Printful refuses the second order with the same external_id
+        await pf.createOrder(order).catch(async (error) => {
+          const raced = isRefusal(error) && (await pf.findOrder(order.external_id))
+          if (raced) return raced
+          throw error
+        })
     // Confirming charges the merchant, so test orders stay drafts
     if (await cl.isTest()) return draft.id
+    if (draft.status !== 'draft' && draft.status !== 'failed') return draft.id
     const confirmed = await pf.confirmOrder(draft.id)
     if (confirmed.status === 'failed') {
       throw new SubmissionError(confirmed.error || 'Printful refused the order. Check your Printful payment method')
     }
     return confirmed.id
-  }
-
-  async function save(shipmentId: string, assignments: string, values: unknown[] = []): Promise<void> {
-    await db.query(
-      `update submissions set ${assignments}, updated_at = now()
-       where organization = $1 and test = $2 and shipment_id = $3`,
-      [...(await key()), shipmentId, ...values],
-    )
   }
 
   async function loadShipment(shipmentId: string): Promise<WithRelated | undefined> {
@@ -174,21 +166,38 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
     }
   }
 
-  async function cancelInPrintful(shipmentId: string): Promise<void> {
-    const order = await pf.findOrder(shipmentId)
+  /** Temporary errors are thrown, so the caller (a webhook or Check now) can try again later. */
+  async function submit(found: WithRelated): Promise<void> {
+    const { resource: shipment } = found
+    let order: PrintfulOrderInput | undefined
+    try {
+      order = toPrintfulOrder(found)
+      const printfulOrderId = await sendToPrintful(order)
+      await record(shipment, { printful_status: 'submitted', printful_order_id: printfulOrderId, printful_error: null })
+    } catch (error) {
+      if (!(error instanceof SubmissionError) && !isRefusal(error)) throw error
+      await record(shipment, { printful_status: 'failed', printful_error: safeMessage(error, order?.recipient) }, {
+        _on_hold: true,
+      })
+    }
+  }
+
+  async function cancelInPrintful(shipment: Resource): Promise<void> {
+    const order = await pf.findOrder(shipment.id)
     // A failed order is neither produced nor charged
     if (order && order.status !== 'canceled' && order.status !== 'failed') {
       try {
         await pf.cancelOrder(order.id)
       } catch (error) {
         if (!isRefusal(error)) throw error
-        await save(shipmentId, `status = 'cancel_refused', error = $4`, [
-          'Canceled in Commerce Layer, but Printful refused to cancel it. It may still be produced and charged',
-        ])
+        await record(shipment, {
+          printful_status: 'cancel_refused',
+          printful_error: 'Canceled in Commerce Layer, but Printful refused to cancel it. It may still be produced and charged',
+        })
         return
       }
     }
-    await save(shipmentId, `status = 'closed', error = null`)
+    await record(shipment, { printful_status: 'closed', printful_error: null })
   }
 
   async function printfulPackage(stockLocation: Resource): Promise<Resource> {
@@ -232,136 +241,116 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
     }
     // Printful archives finished orders
     if (order.status !== 'fulfilled' && order.status !== 'archived') return
-    if (!['shipped', 'delivered'].includes(shipment.attributes.status)) await cl.update(shipment, { _ship: true })
-    await save(shipment.id, `status = 'closed'`)
+    const shipped = ['shipped', 'delivered'].includes(shipment.attributes.status)
+    await record(shipment, { printful_status: 'closed', printful_error: null }, shipped ? {} : { _ship: true })
   }
 
-  async function sync(shipmentId: string, status: string): Promise<void> {
+  /** Holds and releases the shipment as Printful stops and resumes the order, then copies tracking. */
+  async function follow(found: WithRelated, status: PrintfulState['printful_status']): Promise<void> {
+    const { resource: shipment } = found
+    const order = await pf.findOrder(shipment.id)
+    const problem = order && printfulProblem(order)
+    if (problem) {
+      const printful_error = safeMessage(new SubmissionError(problem), recipientOf(found))
+      // Only a hold we placed is released later, so one the merchant placed stays
+      if (status === 'submitted' && shipment.attributes.status === 'picking') {
+        await record(shipment, { printful_status: 'held', printful_error }, { _on_hold: true })
+      } else if (shipment.attributes.metadata?.printful_error !== printful_error) {
+        await record(shipment, { printful_error })
+      }
+      return
+    }
+    if (status === 'held') {
+      const release: Record<string, true> = shipment.attributes.status === 'on_hold' ? { _picking: true } : {}
+      await record(shipment, { printful_status: 'submitted', printful_error: null }, release)
+    } else if (shipment.attributes.metadata?.printful_error) {
+      await record(shipment, { printful_error: null })
+    }
+    if (order) await updateTracking(found, order)
+  }
+
+  /** Brings one shipment in line with Printful, whatever triggered it. Safe to repeat. */
+  async function sync(shipmentId: string): Promise<void> {
     const found = await loadShipment(shipmentId)
     // A missing shipment can also mean lost permissions, so it never cancels anything
     if (!found) return
-    if (isCanceled(found)) return cancelInPrintful(shipmentId)
-    if (status === 'failed') return
     const { resource: shipment } = found
-    try {
-      const order = await pf.findOrder(shipmentId)
-      const problem = order && printfulProblem(order)
-      if (problem) {
-        const error = safeMessage(new SubmissionError(problem), recipientOf(found))
-        // Only a hold we placed is released later, so one the merchant placed stays
-        if (status === 'submitted' && shipment.attributes.status === 'picking') {
-          await cl.update(shipment, { _on_hold: true })
-          await save(shipmentId, `status = 'held', error = $4`, [error])
-        } else {
-          await save(shipmentId, 'error = $4', [error])
-        }
-        return
-      }
-      if (status === 'held') {
-        if (shipment.attributes.status === 'on_hold') await cl.update(shipment, { _picking: true })
-        await save(shipmentId, `status = 'submitted', error = null`)
-      }
-      if (order) await updateTracking(found, order)
-      await save(shipmentId, 'error = null')
-    } catch (error) {
-      if (!isRefusal(error)) throw error
-      await save(shipmentId, 'error = $4', [`Tracking was not updated. ${safeMessage(error)}`])
+    const status = (shipment.attributes.metadata as PrintfulState | undefined)?.printful_status
+    if (status === 'closed' || status === 'cancel_refused') return
+    if (isCanceled(found)) {
+      // Never sent, so there is nothing to cancel
+      if (status) await cancelInPrintful(shipment)
+      return
     }
-  }
-
-  // shortcut: two requests per open order at every check, move to Printful webhooks when there are hundreds
-  async function syncOpen(): Promise<void> {
-    const { rows } = await db.query(
-      `select shipment_id, status from submissions
-       where organization = $1 and test = $2 and status in ('submitted', 'held', 'failed')`,
-      await key(),
-    )
-    for (const { shipment_id, status } of rows) {
-      await sync(shipment_id, status).catch((error) =>
-        console.error(`Shipment ${shipment_id} was not updated: ${safeMessage(error)}`),
-      )
+    if (!status || status === 'failed') {
+      // Not paid yet, or put on hold: a failed one is sent again once the merchant moves it back to picking
+      if (shipment.attributes.status === 'picking') await submit(found)
+      return
     }
-  }
-
-  async function submit(shipmentId: string, attempts: number): Promise<void> {
-    let order: PrintfulOrderInput | undefined
-    try {
-      const found = await loadShipment(shipmentId)
-      if (found && isCanceled(found)) return await cancelInPrintful(shipmentId)
-      if (found?.resource.attributes.status !== 'picking') {
-        // Put on hold by the merchant, or deleted. If it returns to picking, discover() queues it again.
-        await db.query('delete from submissions where organization = $1 and test = $2 and shipment_id = $3', [
-          ...(await key()),
-          shipmentId,
-        ])
-        return
-      }
-      order = toPrintfulOrder(found)
-      const printfulOrderId = await sendToPrintful(order)
-      await save(shipmentId, `status = 'submitted', printful_order_id = $4, error = null`, [printfulOrderId])
-    } catch (error) {
-      const message = safeMessage(error, order?.recipient)
-      if (!(error instanceof SubmissionError) && !isRefusal(error) && attempts < MAX_ATTEMPTS) {
-        await save(shipmentId, 'error = $4', [message])
-        return
-      }
-      // Hold first: if this fails the row stays pending, and the next attempt gets here again
-      await cl.update({ type: 'shipments', id: shipmentId }, { _on_hold: true })
-      await save(shipmentId, `status = 'failed', error = $4`, [message])
-    }
-  }
-
-  async function processDue(): Promise<void> {
-    for (let row = await claim(); row; row = await claim()) {
-      const { shipment_id, attempts } = row
-      await submit(shipment_id, attempts).catch((error) =>
-        console.error(`Shipment ${shipment_id} was not processed: ${safeMessage(error)}`),
-      )
-    }
+    await follow(found, status)
   }
 
   return {
-    async run(): Promise<void> {
-      await discover()
-      await processDue()
-      await syncOpen()
+    sync,
+
+    /**
+     * Syncs the next batch of open Printful shipments, in ID order, to recover what webhooks missed.
+     * Small batches keep each request within the 50 external calls Cloudflare Workers Free allows.
+     */
+    // shortcut: lists every open shipment at each batch, keep a cursor in Commerce Layer if there are hundreds
+    async checkNow(after = ''): Promise<CheckResult> {
+      const printful = { shipping_category_code_eq: 'printful' }
+      const lists = await Promise.all([
+        cl.list('shipments', { ...printful, status_in: 'picking,on_hold' }),
+        ...(['submitted', 'held'] as const).map((status) =>
+          cl.list('shipments', {
+            ...printful,
+            status_eq: 'cancelled',
+            metadata_jcont: JSON.stringify({ printful_status: status }),
+          }),
+        ),
+      ])
+      const ids = [...new Set(lists.flat().map(({ id }) => id))].filter((id) => id > after).sort()
+      const batch = ids.slice(0, BATCH)
+      const errors: CheckResult['errors'] = []
+      for (const shipmentId of batch) {
+        await sync(shipmentId).catch((error) => errors.push({ shipmentId, message: safeMessage(error) }))
+      }
+      return { next: ids.length > BATCH ? batch.at(-1)! : null, errors }
     },
 
     async listProblems(): Promise<Problem[]> {
-      const { rows } = await db.query(
-        `select shipment_id as "shipmentId", shipment_number as "shipmentNumber", error,
-           case status when 'failed' then 'retry' when 'cancel_refused' then 'dismiss' end as action
-         from submissions
-         where organization = $1 and test = $2
-           and (status in ('failed', 'held', 'cancel_refused') or (status = 'submitted' and error is not null))
-         order by updated_at desc`,
-        await key(),
-      )
-      return rows
+      const shipments = await cl.list('shipments', {
+        shipping_category_code_eq: 'printful',
+        metadata_jcont: JSON.stringify({ printful_problem: true }),
+      })
+      return shipments.map(({ id, attributes }) => {
+        const { printful_status, printful_error } = attributes.metadata as PrintfulState
+        return {
+          shipmentId: id,
+          shipmentNumber: attributes.number,
+          error: printful_error ?? '',
+          action: printful_status === 'failed' ? 'retry' : printful_status === 'cancel_refused' ? 'dismiss' : null,
+        }
+      })
     },
 
     async dismiss(shipmentId: string): Promise<void> {
-      const { rows } = await db.query(
-        `update submissions set status = 'closed', updated_at = now()
-         where organization = $1 and test = $2 and shipment_id = $3 and status = 'cancel_refused' returning 1`,
-        [...(await key()), shipmentId],
-      )
-      if (!rows.length) throw new HttpError(409, 'This problem is no longer open')
+      const shipment = await cl.fetchOne('shipments', shipmentId)
+      if (shipment.attributes.metadata?.printful_status !== 'cancel_refused') {
+        throw new HttpError(409, 'This problem is no longer open')
+      }
+      await record(shipment, { printful_status: 'closed', printful_error: null })
     },
 
+    /** Moving the shipment back to picking also fires the webhook; syncing here works without it. */
     async retry(shipmentId: string): Promise<void> {
-      const values = [...(await key()), shipmentId]
-      const failed = `organization = $1 and test = $2 and shipment_id = $3 and status = 'failed'`
-      const { rows } = await db.query(`select 1 from submissions where ${failed}`, values)
-      if (!rows.length) throw new HttpError(409, 'This order is no longer waiting for a retry')
-
-      const shipment: Resource = await cl.fetchOne('shipments', shipmentId)
+      const shipment = await cl.fetchOne('shipments', shipmentId)
+      if (shipment.attributes.metadata?.printful_status !== 'failed') {
+        throw new HttpError(409, 'This order is no longer waiting for a retry')
+      }
       if (shipment.attributes.status === 'on_hold') await cl.update(shipment, { _picking: true })
-      await db.query(
-        `update submissions set status = 'pending', attempts = 0, next_attempt_at = now() where ${failed}`,
-        values,
-      )
-      await processDue()
+      await sync(shipmentId)
     },
   }
 }
