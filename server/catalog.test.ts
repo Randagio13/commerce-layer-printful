@@ -270,7 +270,7 @@ test('a Commerce Layer webhook syncs its shipment only when signed with a known 
       synced.push(id)
     },
   } as unknown as Orders
-  const server = createServer(createHandler(cl, products, orders, ['old', 'secret'])).listen(0)
+  const server = createServer(createHandler(cl, products, orders, { commerceLayer: ['old', 'secret'] })).listen(0)
   t.after(() => server.close())
   const body = JSON.stringify({ data: { id: 'shp1', type: 'shipments', attributes: { status: 'picking' } } })
   const sign = (secret: string, text = body) => createHmac('sha256', secret).update(text).digest('base64')
@@ -293,4 +293,28 @@ test('a Commerce Layer webhook syncs its shipment only when signed with a known 
   // A temporary failure answers 5xx, so Commerce Layer retries
   failNext = true
   assert.equal(await call(sign('secret')), 500)
+})
+
+test('a Printful webhook syncs the shipment of its order only at the secret address', async (t) => {
+  const { cl, products } = setup()
+  const synced: string[] = []
+  const orders = { sync: async (id: string) => void synced.push(id) } as unknown as Orders
+  const server = createServer(createHandler(cl, products, orders, { printful: 's3cret' })).listen(0)
+  t.after(() => server.close())
+  const call = async (secret: string, body: unknown) => {
+    const url = `http://localhost:${(server.address() as AddressInfo).port}/api/webhooks/printful/${secret}`
+    return (await fetch(url, { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) })).status
+  }
+  const event = (externalId: unknown) => ({ type: 'package_shipped', data: { order: { id: 9, external_id: externalId } } })
+
+  assert.equal(await call('wrong', event('shp1')), 404)
+  assert.equal(await call('s3cret-', event('shp1')), 404)
+  assert.deepEqual(synced, [])
+
+  assert.equal(await call('s3cret', event('shp1')), 200)
+  // Orders created outside this integration are acknowledged and ignored
+  assert.equal(await call('s3cret', event(null)), 200)
+  assert.equal(await call('s3cret', event('../skus')), 200)
+  assert.equal(await call('s3cret', 'not json'), 400)
+  assert.deepEqual(synced, ['shp1'])
 })

@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Catalog } from './catalog.ts'
 import { type CommerceLayer, readClaims } from './commerceLayer.ts'
@@ -49,13 +50,40 @@ export interface Reply {
 }
 
 /** The API without a transport, so Node and every platform serve the same routes. */
-export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, webhookSecrets: string[] = []) {
+function parse(body: string): any {
+  try {
+    return JSON.parse(body)
+  } catch {
+    throw new HttpError(400, 'Not JSON')
+  }
+}
+
+const sameSecret = (given: string, expected: string) =>
+  given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected))
+
+export interface WebhookSecrets {
+  /** One shared secret per Commerce Layer webhook. */
+  commerceLayer?: string[]
+  /** Printful does not sign its webhooks, so this secret is part of their address. */
+  printful?: string
+}
+
+export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, secrets: WebhookSecrets = {}) {
   /** The payload is only a hint: sync reads the shipment again and acts on its current status, whatever the topic. */
-  async function webhook(body: string, signature: string | undefined): Promise<unknown> {
-    if (!(await signedBy(webhookSecrets, body, signature))) throw new HttpError(401, 'Invalid signature')
-    const id = JSON.parse(body)?.data?.id
+  async function commerceLayerWebhook(body: string, signature: string | undefined): Promise<unknown> {
+    if (!(await signedBy(secrets.commerceLayer ?? [], body, signature))) throw new HttpError(401, 'Invalid signature')
+    const id = parse(body)?.data?.id
     if (typeof id !== 'string') throw new HttpError(400, 'Not a shipment')
     await orders.sync(id)
+    return {}
+  }
+
+  /** Unsigned, so a forged call can at most make sync read the shipment and the Printful order again. */
+  async function printfulWebhook(secret: string, body: string): Promise<unknown> {
+    if (!secrets.printful || !sameSecret(secret, secrets.printful)) throw new HttpError(404, 'Not found')
+    // Our orders carry the shipment ID as external_id; others in the store carry none or their own
+    const shipmentId = parse(body)?.data?.order?.external_id
+    if (typeof shipmentId === 'string' && /^\w+$/.test(shipmentId)) await orders.sync(shipmentId)
     return {}
   }
 
@@ -96,7 +124,11 @@ export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, w
     try {
       // Webhooks: a non-2xx answer makes Commerce Layer retry, so temporary errors fall through to 5xx below
       if (method === 'POST' && url.pathname === '/api/webhooks/commercelayer') {
-        return { status: 200, body: await webhook(await readBody(), header('x-commercelayer-signature')) }
+        return { status: 200, body: await commerceLayerWebhook(await readBody(), header('x-commercelayer-signature')) }
+      }
+      const printfulSecret = /^\/api\/webhooks\/printful\/([^/]+)$/.exec(url.pathname)?.[1]
+      if (method === 'POST' && printfulSecret) {
+        return { status: 200, body: await printfulWebhook(printfulSecret, await readBody()) }
       }
       await authorize(cl, header('authorization'))
       return { status: 200, body: await route(method, url) }
