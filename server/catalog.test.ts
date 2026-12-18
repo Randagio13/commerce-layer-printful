@@ -56,7 +56,9 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
       if (items[0].sync_variant_id === refuseEstimate) return json({ error: { message: 'Not available there' } }, 400)
       const subtotal = variants.find(({ id }) => id === items[0].sync_variant_id)!.variant_id === 4142 ? 19 : 17
       const shipping = recipient.country_code === 'IT' ? 4.5 : 9
-      return json({ result: { costs: { subtotal, shipping, digitization: 1, vat: 2, tax: 0, total: subtotal + shipping + 1 + 2 } } })
+      // VAT of 20% on everything, the one-time digitization included
+      const vat = (subtotal + shipping + 1) * 0.2
+      return json({ result: { costs: { subtotal, shipping, digitization: 1, vat, tax: 0, total: (subtotal + shipping + 1) * 1.2 } } })
     }
     if (url.pathname === '/store/products') {
       const products = [7, 8].map((id) => ({ id, name: `Product ${id}`, variants: variants.length, thumbnail_url: null }))
@@ -195,20 +197,20 @@ test('cost is one Printful estimate per group of variants that cost the same, sh
   // 1 and 2 share catalog price and print files; 3 is a bigger size; 4 prints nothing
   assert.deepEqual(estimates.sort(), [1, 3, 4])
   assert.deepEqual(costs, [
-    // Production, shipping and tax of one item; the one-time digitization apart
-    { variantId: 1, cost: 23.5, oneTime: 1 },
-    { variantId: 2, cost: 23.5, oneTime: 1 },
-    { variantId: 3, cost: 25.5, oneTime: 1 },
-    { variantId: 4, cost: 23.5, oneTime: 1 },
+    // Production, shipping and tax of one item; the one-time digitization apart, with its own tax
+    { variantId: 1, cost: 25.8, oneTime: 1.2 },
+    { variantId: 2, cost: 25.8, oneTime: 1.2 },
+    { variantId: 3, cost: 28.2, oneTime: 1.2 },
+    { variantId: 4, cost: 25.8, oneTime: 1.2 },
   ])
-  assert.equal((await products.getCosts(7, 'CH'))[0]?.cost, 28)
+  assert.equal((await products.getCosts(7, 'CH'))[0]?.cost, 31.2)
 })
 
 test('a variant Printful cannot estimate has no cost, and the others still do', async () => {
   variants = [variant(1), variant(3, { variant_id: 4142 })]
   refuseEstimate = 3
   const costs = await setup().products.getCosts(7, 'IT')
-  assert.deepEqual(costs.map(({ variantId, cost }) => [variantId, cost]), [[1, 23.5], [3, null]])
+  assert.deepEqual(costs.map(({ variantId, cost }) => [variantId, cost]), [[1, 25.8], [3, null]])
 })
 
 test('countries are those Printful estimates without a state', async () => {

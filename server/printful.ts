@@ -25,6 +25,8 @@ export interface PrintfulCosts {
   subtotal: number
   shipping: number
   digitization: number
+  vat: number
+  tax: number
   total: number
 }
 

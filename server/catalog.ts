@@ -265,11 +265,12 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
       return Promise.all(
         variants.map(async ({ id }, index) => {
           const costs = await groups.get(keyOf(variants[index]!))!
-          return {
-            variantId: id,
-            cost: costs && Math.round((costs.total - costs.digitization) * 100) / 100,
-            oneTime: costs?.digitization ?? 0,
-          }
+          if (!costs) return { variantId: id, cost: null, oneTime: 0 }
+          // The total taxes the one-time digitization too: move its share of the tax with it
+          const taxes = costs.vat + costs.tax
+          const oneTime = costs.digitization * (1 + taxes / (costs.total - taxes))
+          const cents = (amount: number) => Math.round(amount * 100) / 100
+          return { variantId: id, cost: cents(costs.total - oneTime), oneTime: cents(oneTime) }
         }),
       )
     },
