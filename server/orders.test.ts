@@ -11,6 +11,8 @@ interface FakeShipment {
   printfulVariantId?: number
   shippingMethod?: object
   weight?: number
+  /** Shipping category code, `printful` when missing. */
+  category?: string
   metadata: PrintfulState
 }
 let shipments: Record<string, FakeShipment>
@@ -62,6 +64,7 @@ const cl = {
       ],
       order: [{ id: 'order', type: 'orders', attributes: { customer_email: 'ada@example.com', status: shipment.orderStatus ?? 'approved' } }],
       stock_location: [{ id: 'location', type: 'stock_locations', attributes: {} }],
+      shipping_category: [{ id: 'category', type: 'shipping_categories', attributes: { code: shipment.category ?? 'printful' } }],
       parcels: created.filter((item) => item.type === 'parcels' && item.related.shipment!.id === id),
       shipping_method: [{ id: 'method', type: 'shipping_methods', attributes: { metadata: shipment.shippingMethod ?? {} } }],
       stock_line_items: [{ id: 'line', type: 'stock_line_items', attributes: { sku_code: 'TEE', quantity: 2 } }],
@@ -438,6 +441,14 @@ test('a shipment the merchant put on hold is never released', async () => {
   await submissions.sync('s1')
   assert.equal(shipments.s1!.status, 'on_hold')
   assert.deepEqual(await submissions.listProblems(), [])
+})
+
+test('a shipment outside the Printful shipping category is never touched', async () => {
+  shipments.mug = { status: 'picking', category: 'warehouse', metadata: {} }
+  await submissions.sync('mug')
+  assert.equal(shipments.mug!.status, 'picking')
+  assert.deepEqual(shipments.mug!.metadata, {})
+  assert.equal(printfulOrders.size, 0)
 })
 
 test('a missing shipment never cancels the Printful order', async () => {

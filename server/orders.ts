@@ -157,7 +157,7 @@ export function orders(cl: CommerceLayer, pf: Printful) {
   }
 
   async function loadShipment(shipmentId: string): Promise<WithRelated | undefined> {
-    const include = 'stock_line_items.sku,shipping_address,shipping_method,order,parcels,stock_location'
+    const include = 'stock_line_items.sku,shipping_address,shipping_method,order,parcels,stock_location,shipping_category'
     try {
       return await cl.fetchWith('shipments', shipmentId, include)
     } catch (error) {
@@ -275,7 +275,9 @@ export function orders(cl: CommerceLayer, pf: Printful) {
     const found = await loadShipment(shipmentId)
     // A missing shipment can also mean lost permissions, so it never cancels anything
     if (!found) return
-    const { resource: shipment } = found
+    const { resource: shipment, related } = found
+    // Webhooks report every shipment; only the ones of Printful SKUs are ours
+    if (related(shipment, 'shipping_category')[0]?.attributes.code !== 'printful') return
     const status = (shipment.attributes.metadata as PrintfulState | undefined)?.printful_status
     if (status === 'closed' || status === 'cancel_refused') return
     if (isCanceled(found)) {
