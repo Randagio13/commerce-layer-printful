@@ -1,5 +1,6 @@
 import {
   Alert,
+  Avatar,
   Badge,
   Button,
   InputSimpleSelect,
@@ -49,6 +50,8 @@ const priceNote = {
 function noteFor({ status, conflict, priceStatus }: CatalogVariant): string {
   if (status === 'unavailable') return 'Ignored or not set up in Printful.'
   if (conflict) return conflictNote[conflict]
+  // A new SKU always comes with its price: say it only when it is news
+  if (status === 'new' && priceStatus === 'missing') return ''
   return priceStatus ? priceNote[priceStatus] : ''
 }
 
@@ -61,6 +64,21 @@ interface Props {
 /** Needs a SKU or a price that an import creates. */
 const isPending = ({ status, priceStatus }: CatalogVariant) =>
   status === 'new' || (status === 'linked' && priceStatus === 'missing')
+
+/** "27 to import · 1 linked": what this product still needs, in the order a merchant acts on it. */
+function summaryOf(variants: CatalogVariant[]): string {
+  const count = (test: (variant: CatalogVariant) => boolean) => variants.filter(test).length
+  const conflicts = count(({ status }) => status === 'conflict')
+  return ([
+    [count(isPending), 'to import'],
+    [conflicts, conflicts === 1 ? 'conflict' : 'conflicts'],
+    [count(({ status, priceStatus }) => status === 'linked' && priceStatus !== 'missing'), 'linked'],
+    [count(({ status }) => status === 'unavailable'), 'unavailable'],
+  ] as const)
+    .filter(([total]) => total > 0)
+    .map(([total, label]) => `${total} ${label}`)
+    .join(' · ')
+}
 
 export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
   const call = useApi()
@@ -128,7 +146,11 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
           <InputSimpleSelect
             id="price-list"
             label="Price list"
-            hint={{ text: 'Printful retail prices go here. Existing prices are never changed.' }}
+            hint={{
+              text: priceListId
+                ? 'Printful retail prices go here. Existing prices are never changed.'
+                : 'Choose a price list to import: Printful retail prices go there. Existing prices are never changed.',
+            }}
             value={priceListId}
             disabled={importing != null}
             onChange={(event) => onPriceListChange(event.currentTarget.value)}
@@ -158,34 +180,55 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
             </Spacer>
           )}
           <Section title="Variants">
+            <Spacer bottom="4">
+              <Text size="small" variant="info">
+                {summaryOf(product.variants)}
+              </Text>
+            </Spacer>
             <Table
               thead={
                 <Tr>
                   <Th>Variant</Th>
                   <Th>Retail price</Th>
                   <Th>Status</Th>
+                  <Th>
+                    <span className="sr-only">Action</span>
+                  </Th>
                 </Tr>
               }
               tbody={product.variants.map((variant) => (
                 <Tr key={variant.id}>
                   <Td>
-                    <Text tag="div" weight="semibold">
-                      {variant.name}
-                    </Text>
-                    <Text tag="div" size="small" variant="info">
-                      {variant.skuCode}
-                    </Text>
+                    <div className="flex items-center gap-3">
+                      <Avatar src={variant.imageUrl ?? null} alt="" size="small" className="shrink-0" />
+                      <div>
+                        <Text tag="div" weight="semibold">
+                          {/* Every variant repeats the product name: show what tells them apart */}
+                          {variant.name.replace(`${product.name} / `, '')}
+                        </Text>
+                        <Text tag="div" size="small" variant="info">
+                          {variant.skuCode}
+                        </Text>
+                      </div>
+                    </div>
                   </Td>
-                  <Td>{variant.retailPrice ? `${variant.retailPrice} ${variant.currency}` : '-'}</Td>
+                  <Td className="whitespace-nowrap">
+                    {variant.retailPrice ? `${variant.retailPrice} ${variant.currency}` : '-'}
+                  </Td>
                   <Td>
                     <Badge variant={statusBadge[variant.status].variant}>{statusBadge[variant.status].label}</Badge>
                     <Text tag="div" size="small" variant="info">
                       {noteFor(variant)}
                     </Text>
-                    {isPending(variant) && (
+                  </Td>
+                  <Td className="text-right whitespace-nowrap">
+                    {/* Without a price list there is nothing to import into, so no action is offered */}
+                    {priceListId && isPending(variant) && (
                       <Button
-                        variant="link"
-                        disabled={importing != null || !priceListId}
+                        variant="secondary"
+                        size="mini"
+                        disabled={importing != null}
+                        aria-label={`Import ${variant.skuCode}`}
                         onClick={() => runImport(variant)}
                       >
                         {variant.status === 'new' ? 'Import' : 'Import price'}
@@ -193,14 +236,16 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
                     )}
                     {variant.status === 'conflict' && variant.conflict !== 'duplicate_code' && (
                       <Button
-                        variant="link"
+                        variant="secondary"
+                        size="mini"
                         disabled={importing != null}
+                        aria-label={`Link existing SKU ${variant.skuCode}`}
                         onClick={() => {
                           setToLink(variant)
                           confirmLink()
                         }}
                       >
-                        Link existing SKU
+                        Link SKU
                       </Button>
                     )}
                   </Td>
