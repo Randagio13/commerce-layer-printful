@@ -29,6 +29,10 @@ function matches(item: Stored, filter: string, value: string): boolean {
     return Object.entries(JSON.parse(value)).every(([key, expected]) => item.attributes.metadata?.[key] === expected)
   }
   if (filter === 'price_list_id_eq') return item.relationships.price_list?.data.id === value
+  if (filter === 'shipping_category_code_eq') {
+    const category = db.find(({ id }) => id === item.relationships.shipping_category?.data.id)
+    return category?.attributes.code === value
+  }
   const [, field, operator] = /^(.+)_(in|eq)$/.exec(filter)!
   return (operator === 'in' ? value.split(',') : [value]).includes(item.attributes[field!])
 }
@@ -38,6 +42,10 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
   if (url.hostname === 'localhost') return realFetch(input, init)
   if (url.hostname === 'auth.commercelayer.io') return json({ access_token: jwt() })
   if (url.hostname === 'api.printful.com') {
+    if (url.pathname === '/store/products') {
+      const products = [7, 8].map((id) => ({ id, name: `Product ${id}`, variants: variants.length, thumbnail_url: null }))
+      return json({ result: products, paging: { total: products.length } })
+    }
     return json({ result: { sync_product: { id: 7, name: 'Tee' }, sync_variants: variants } })
   }
   if (url.pathname === '/oauth/tokeninfo') {
@@ -139,6 +147,21 @@ test('a single variant can be imported on its own', async () => {
   assert.deepEqual(result.variants.map(({ status }) => status), ['new', 'linked'])
   assert.deepEqual(ofType('skus').map(({ attributes }) => attributes.code), ['TEE-2'])
   assert.equal(ofType('prices').length, 1)
+})
+
+test('the catalog says how many variants of each product are imported', async () => {
+  const { products } = setup()
+  await products.importProduct(7, 'eur', 0, 1)
+  existingSku('ELSEWHERE', { printful_product_id: 8 })
+
+  assert.deepEqual(
+    (await products.listProducts()).map(({ id, variants, imported }) => [id, variants, imported]),
+    [
+      [7, 2, 1],
+      // A SKU outside the Printful shipping category is not fulfilled by Printful
+      [8, 2, 0],
+    ],
+  )
 })
 
 test('a large product is imported in batches of ten, and a refused variant does not loop', async () => {

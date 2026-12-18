@@ -3,11 +3,12 @@ import {
   Avatar,
   Badge,
   Button,
+  EmptyState,
   InputSimpleSelect,
   PageLayout,
+  PageLoading,
   Section,
   Spacer,
-  Spinner,
   Table,
   Td,
   Text,
@@ -27,8 +28,9 @@ interface PriceList {
   currency: string
 }
 
+/** An actionable state gets color; one that needs nothing stays gray. */
 const statusBadge = {
-  new: { label: 'To import', variant: 'secondary' },
+  new: { label: 'To import', variant: 'primary' },
   linked: { label: 'Linked', variant: 'success-solid' },
   conflict: { label: 'Conflict', variant: 'warning-solid' },
   unavailable: { label: 'Unavailable', variant: 'secondary' },
@@ -57,9 +59,16 @@ function noteFor({ status, conflict, priceStatus }: CatalogVariant): string {
 
 interface Props {
   id: string
-  priceListId: string
+  /** The last price list chosen; ignored when it no longer exists. */
+  savedPriceListId: string
   onPriceListChange: (id: string) => void
 }
+
+const PRINTFUL_DASHBOARD = 'https://www.printful.com/dashboard'
+
+/** In the merchant's locale, like the rest of the Dashboard. */
+const formatPrice = (amount: string, currency: string) =>
+  new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(Number(amount))
 
 /** Needs a SKU or a price that an import creates. */
 const isPending = ({ status, priceStatus }: CatalogVariant) =>
@@ -80,11 +89,15 @@ function summaryOf(variants: CatalogVariant[]): string {
     .join(' · ')
 }
 
-export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
+export function ProductPage({ id, savedPriceListId, onPriceListChange }: Props) {
   const call = useApi()
   const [, setLocation] = useLocation()
-  const { data: priceLists, error: priceListsError } = useGet<PriceList[]>('price-lists')
-  const { data: product, error, mutate } = useGet<CatalogProduct>(`products/${id}?priceListId=${priceListId}`)
+  const { data: priceLists, error: priceListsError, mutate: reloadPriceLists } = useGet<PriceList[]>('price-lists')
+  const priceListId = priceLists?.some((list) => list.id === savedPriceListId) ? savedPriceListId : ''
+  // Waits for the price lists, so a deleted saved one is never asked for
+  const { data: product, error, mutate } = useGet<CatalogProduct>(
+    priceLists ? `products/${id}?priceListId=${priceListId}` : null,
+  )
   const [importing, setImporting] = useState<string>()
   const [failed, setFailed] = useState<ImportResult['errors']>([])
   const [toLink, setToLink] = useState<CatalogVariant>()
@@ -132,15 +145,41 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
   }
 
   const loadError = error ?? priceListsError
+  if (!loadError && (!product || !priceLists)) return <PageLoading />
   return (
     <PageLayout
       title={product?.name ?? 'Product'}
-      navigationButton={{ label: 'Catalog', onClick: () => setLocation('/') }}
+      navigationButton={{
+        label: 'Catalog',
+        // Leaving would hide the progress of an import that keeps running
+        onClick: () => (importing ? toast('Wait for the import to finish') : setLocation('/')),
+      }}
+      toolbar={{
+        buttons: [
+          {
+            label: 'Open Printful',
+            variant: 'secondary',
+            size: 'small',
+            onClick: () => window.open(PRINTFUL_DASHBOARD, '_blank', 'noopener'),
+          },
+        ],
+      }}
     >
-      {loadError ? (
-        <Alert status="error">{loadError.message}</Alert>
-      ) : !product || !priceLists ? (
-        <Spinner />
+      {loadError || !product || !priceLists ? (
+        <EmptyState
+          title="This product could not be loaded"
+          description={loadError?.message}
+          action={
+            <Button
+              onClick={() => {
+                void reloadPriceLists()
+                void mutate()
+              }}
+            >
+              Try again
+            </Button>
+          }
+        />
       ) : (
         <>
           <InputSimpleSelect
@@ -162,11 +201,14 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
           <Spacer top="6" bottom="14">
             <Button onClick={() => runImport()} disabled={importing != null || !priceListId || !pending?.length}>
               {importing
-                ? `Importing ${importing}...`
+                ? `Importing ${importing}…`
                 : pending?.length
                   ? `Import ${pending.length === 1 ? '1 variant' : `${pending.length} variants`}`
                   : 'Nothing to import'}
             </Button>
+            <div aria-live="polite" className="sr-only">
+              {importing ? `Importing ${importing}` : ''}
+            </div>
           </Spacer>
           {failed.length > 0 && (
             <Spacer bottom="14">
@@ -213,7 +255,7 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
                     </div>
                   </Td>
                   <Td className="whitespace-nowrap">
-                    {variant.retailPrice ? `${variant.retailPrice} ${variant.currency}` : '-'}
+                    {variant.retailPrice ? formatPrice(variant.retailPrice, variant.currency) : '-'}
                   </Td>
                   <Td>
                     <Badge variant={statusBadge[variant.status].variant}>{statusBadge[variant.status].label}</Badge>

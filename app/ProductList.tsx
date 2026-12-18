@@ -1,4 +1,15 @@
-import { Alert, Avatar, Button, EmptyState, HomePageLayout, ListItem, Section, Spacer, Spinner, Text } from '@commercelayer/app-elements'
+import {
+  Alert,
+  Avatar,
+  Button,
+  EmptyState,
+  HomePageLayout,
+  ListItem,
+  Section,
+  SkeletonTemplate,
+  Spacer,
+  Text,
+} from '@commercelayer/app-elements'
 import { useLocation } from 'wouter'
 import type { Problem } from '../server/orders.ts'
 import { useGet } from './api.ts'
@@ -7,12 +18,22 @@ interface Product {
   id: number
   name: string
   variants: number
+  imported: number
   thumbnailUrl: string | null
 }
 
+/** Shaped like real rows, so the list does not jump when it arrives. */
+const placeholders: Product[] = [1, 2, 3].map((id) => ({
+  id: -id,
+  name: 'Loading product',
+  variants: 1,
+  imported: 0,
+  thumbnailUrl: null,
+}))
+
 export function ProductList() {
-  const { data: products, error } = useGet<Product[]>('products')
-  const { data: problems } = useGet<Problem[]>('problems')
+  const { data: products, error, mutate, isValidating } = useGet<Product[]>('products')
+  const { data: problems, error: problemsError } = useGet<Problem[]>('problems')
   const [, setLocation] = useLocation()
 
   return (
@@ -40,32 +61,45 @@ export function ProductList() {
           </Alert>
         </Spacer>
       )}
+      {problemsError && (
+        <Spacer top="14">
+          <Alert status="warning">Shipment problems could not be loaded: {problemsError.message}</Alert>
+        </Spacer>
+      )}
       <Spacer top="14">
         {error ? (
-          <Alert status="error">{error.message}</Alert>
-        ) : !products ? (
-          <Spinner />
-        ) : products.length === 0 ? (
+          <EmptyState
+            title="The catalog could not be loaded"
+            description={error.message}
+            action={
+              <Button disabled={isValidating} onClick={() => mutate()}>
+                Try again
+              </Button>
+            }
+          />
+        ) : products?.length === 0 ? (
           <EmptyState title="No products yet" description="Add a product to your Printful store, then come back here." />
         ) : (
-          <Section title="Products">
-            {products.map(({ id, name, variants, thumbnailUrl }) => (
-              <ListItem
-                key={id}
-                icon={<Avatar src={thumbnailUrl} alt="" size="small" />}
-                onClick={() => setLocation(`/products/${id}`)}
-              >
-                <div>
-                  <Text tag="div" weight="semibold">
-                    {name}
-                  </Text>
-                  <Text tag="div" size="small" variant="info">
-                    {variants === 1 ? '1 variant' : `${variants} variants`}
-                  </Text>
-                </div>
-              </ListItem>
-            ))}
-          </Section>
+          <SkeletonTemplate isLoading={!products}>
+            <Section title="Products">
+              {(products ?? placeholders).map(({ id, name, variants, imported, thumbnailUrl }) => (
+                <ListItem
+                  key={id}
+                  icon={<Avatar src={thumbnailUrl} alt="" size="small" />}
+                  onClick={products && (() => setLocation(`/products/${id}`))}
+                >
+                  <div>
+                    <Text tag="div" weight="semibold">
+                      {name}
+                    </Text>
+                    <Text tag="div" size="small" variant="info">
+                      {imported} of {variants} {variants === 1 ? 'variant' : 'variants'} imported
+                    </Text>
+                  </div>
+                </ListItem>
+              ))}
+            </Section>
+          </SkeletonTemplate>
         )}
       </Spacer>
     </HomePageLayout>
