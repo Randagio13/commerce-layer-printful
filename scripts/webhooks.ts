@@ -30,7 +30,7 @@ if (current && !current.startsWith(printfulBase)) {
   throw new Error(`Printful already sends this store's webhooks to ${current}. Remove it in Printful first.`)
 }
 const printfulSecret = current?.slice(printfulBase.length) || randomBytes(32).toString('base64url')
-const events = ['package_shipped', 'order_put_hold', 'order_remove_hold', 'order_failed', 'order_canceled']
+const events = ['package_shipped', 'order_put_hold', 'order_remove_hold', 'order_failed', 'order_canceled', 'product_updated']
 await pf.setWebhook(printfulBase + printfulSecret, events)
 
 console.log(`CL_WEBHOOK_SECRETS=${secrets.join(',')}`)

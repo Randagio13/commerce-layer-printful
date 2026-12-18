@@ -43,6 +43,7 @@ const conflictNote = {
 const priceNote = {
   set: '',
   missing: 'Price will be imported',
+  outdated: 'Retail price changed in Printful',
   currency_mismatch: 'Price not imported: different currency from the price list',
   no_retail_price: 'Price not imported: no retail price in Printful',
 }
@@ -61,18 +62,22 @@ interface Props {
   onPriceListChange: (id: string) => void
 }
 
-/** Needs a SKU or a price that an import creates. */
-const isPending = ({ status, priceStatus }: CatalogVariant) =>
-  status === 'new' || (status === 'linked' && priceStatus === 'missing')
+const isOutdated = ({ status, priceStatus }: CatalogVariant) => status === 'linked' && priceStatus === 'outdated'
+
+/** Needs a SKU or a price that an import creates or updates. */
+const isPending = (variant: CatalogVariant) =>
+  variant.status === 'new' || (variant.status === 'linked' && variant.priceStatus === 'missing') || isOutdated(variant)
 
 /** "27 to import · 1 linked": what this product still needs, in the order a merchant acts on it. */
 function summaryOf(variants: CatalogVariant[]): string {
   const count = (test: (variant: CatalogVariant) => boolean) => variants.filter(test).length
   const conflicts = count(({ status }) => status === 'conflict')
+  const changes = count(isOutdated)
   return ([
-    [count(isPending), 'to import'],
+    [count((variant) => isPending(variant) && !isOutdated(variant)), 'to import'],
+    [changes, changes === 1 ? 'price change' : 'price changes'],
     [conflicts, conflicts === 1 ? 'conflict' : 'conflicts'],
-    [count(({ status, priceStatus }) => status === 'linked' && priceStatus !== 'missing'), 'linked'],
+    [count((variant) => variant.status === 'linked' && !isPending(variant)), 'linked'],
     [count(({ status }) => status === 'unavailable'), 'unavailable'],
   ] as const)
     .filter(([total]) => total > 0)
@@ -148,8 +153,8 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
             label="Price list"
             hint={{
               text: priceListId
-                ? 'Printful retail prices go here. Existing prices are never changed.'
-                : 'Choose a price list to import: Printful retail prices go there. Existing prices are never changed.',
+                ? 'Printful retail prices go here, and follow their changes in Printful.'
+                : 'Choose a price list to import: Printful retail prices go there, and follow their changes in Printful.',
             }}
             value={priceListId}
             disabled={importing != null}
@@ -163,7 +168,9 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
             <Button onClick={() => runImport()} disabled={importing != null || !priceListId || !pending?.length}>
               {importing
                 ? `Importing ${importing}...`
-                : pending?.length
+                : pending?.length && pending.every(isOutdated)
+                  ? `Update ${pending.length === 1 ? '1 price' : `${pending.length} prices`}`
+                  : pending?.length
                   ? `Import ${pending.length === 1 ? '1 variant' : `${pending.length} variants`}`
                   : 'Nothing to import'}
             </Button>
@@ -228,10 +235,10 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
                         variant="secondary"
                         size="mini"
                         disabled={importing != null}
-                        aria-label={`Import ${variant.skuCode}`}
+                        aria-label={`${isOutdated(variant) ? 'Update price of' : 'Import'} ${variant.skuCode}`}
                         onClick={() => runImport(variant)}
                       >
-                        {variant.status === 'new' ? 'Import' : 'Import price'}
+                        {variant.status === 'new' ? 'Import' : isOutdated(variant) ? 'Update price' : 'Import price'}
                       </Button>
                     )}
                     {variant.status === 'conflict' && variant.conflict !== 'duplicate_code' && (

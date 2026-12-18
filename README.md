@@ -1,6 +1,6 @@
 # Commerce Layer–Printful integration
 
-Imports Printful products into Commerce Layer as SKUs with prices, and sends paid shipments to Printful. It copies tracking back, cancels refunded orders in Printful and lists the orders Printful stops. It keeps no database: the Printful state of each shipment is stored in its Commerce Layer metadata. See [the decisions](docs/adr/0001-self-hosted-integration.md) and [the glossary](GLOSSARY.md).
+Imports Printful products into Commerce Layer as SKUs with prices, keeps those prices in step with the Printful retail prices, and sends paid shipments to Printful. It copies tracking back, cancels refunded orders in Printful and lists the orders Printful stops. It keeps no database: the Printful state of each shipment is stored in its Commerce Layer metadata. See [the decisions](docs/adr/0001-self-hosted-integration.md) and [the glossary](GLOSSARY.md).
 
 ## Run locally
 
@@ -20,7 +20,7 @@ Each merchant deploys their own copy. It serves the app and the API from one add
 
 Then add the deployed address to your Commerce Layer organization as a custom app of type **Generic**: an SKUs app cannot create prices. The type cannot be changed later, and any other type is refused with "Invalid token" in the browser console.
 
-Last, `pnpm webhooks https://your-deployment-address` creates the Commerce Layer webhooks for paid and cancelled shipments, so they reach Printful at once, and the Printful webhook for tracking, holds, failures and cancellations, so they reach Commerce Layer at once. It prints `CL_WEBHOOK_SECRETS=...` and `PRINTFUL_WEBHOOK_SECRET=...`: add them to the settings and redeploy. Running it again creates nothing new and prints the same lines. Printful keeps one webhook address per store: if the store already sends its webhooks elsewhere, the script stops. A shipment whose webhook keeps failing is still caught by **Check now**.
+Last, `pnpm webhooks https://your-deployment-address` creates the Commerce Layer webhooks for paid and cancelled shipments, so they reach Printful at once, and the Printful webhook for tracking, holds, failures, cancellations and product changes, so they reach Commerce Layer at once. After upgrading from a version without price updates, run it again to add product changes. It prints `CL_WEBHOOK_SECRETS=...` and `PRINTFUL_WEBHOOK_SECRET=...`: add them to the settings and redeploy. Running it again creates nothing new and prints the same lines. Printful keeps one webhook address per store: if the store already sends its webhooks elsewhere, the script stops. A shipment whose webhook keeps failing is still caught by **Check now**; a price that did not follow shows as changed on its product page.
 
 ### Cloudflare Workers
 
