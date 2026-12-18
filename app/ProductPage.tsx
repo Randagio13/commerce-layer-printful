@@ -58,32 +58,46 @@ interface Props {
   onPriceListChange: (id: string) => void
 }
 
+/** Needs a SKU or a price that an import creates. */
+const isPending = ({ status, priceStatus }: CatalogVariant) =>
+  status === 'new' || (status === 'linked' && priceStatus === 'missing')
+
 export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
   const call = useApi()
   const [, setLocation] = useLocation()
   const { data: priceLists, error: priceListsError } = useGet<PriceList[]>('price-lists')
   const { data: product, error, mutate } = useGet<CatalogProduct>(`products/${id}?priceListId=${priceListId}`)
-  const [importing, setImporting] = useState(false)
+  const [importing, setImporting] = useState<string>()
   const [failed, setFailed] = useState<ImportResult['errors']>([])
   const [toLink, setToLink] = useState<CatalogVariant>()
   const { show: confirmLink, ConfirmDialog } = useConfirmDialog()
 
-  const pending = product?.variants.filter(
-    ({ status, priceStatus }) => status === 'new' || (status === 'linked' && priceStatus === 'missing'),
-  )
+  const pending = product?.variants.filter(isPending)
 
+  /** One batch per request, so no request makes too many API calls. */
   async function runImport() {
-    setImporting(true)
+    const total = pending?.length ?? 0
+    setImporting(`0 of ${total}`)
     try {
-      const { errors, ...updated } = await call<ImportResult>(`products/${id}/import?priceListId=${priceListId}`, 'POST')
-      setFailed(errors)
-      await mutate(updated, { revalidate: false })
-      if (errors.length === 0) toast('Import completed', { type: 'success' })
+      const failures: ImportResult['errors'] = []
+      let after: number | null = 0
+      do {
+        const { errors, next, ...updated }: ImportResult = await call(
+          `products/${id}/import?priceListId=${priceListId}&after=${after}`,
+          'POST',
+        )
+        failures.push(...errors)
+        after = next
+        await mutate(updated, { revalidate: false })
+        setImporting(`${total - updated.variants.filter(isPending).length} of ${total}`)
+      } while (after)
+      setFailed(failures)
+      if (failures.length === 0) toast('Import completed', { type: 'success' })
     } catch (cause) {
       toast((cause as Error).message, { type: 'error' })
       await mutate()
     } finally {
-      setImporting(false)
+      setImporting(undefined)
     }
   }
 
@@ -114,7 +128,7 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
             label="Price list"
             hint={{ text: 'Printful retail prices go here. Existing prices are never changed.' }}
             value={priceListId}
-            disabled={importing}
+            disabled={importing != null}
             onChange={(event) => onPriceListChange(event.currentTarget.value)}
             options={[
               { value: '', label: 'Select a price list' },
@@ -122,9 +136,9 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
             ]}
           />
           <Spacer top="6" bottom="14">
-            <Button onClick={runImport} disabled={importing || !priceListId || !pending?.length}>
+            <Button onClick={runImport} disabled={importing != null || !priceListId || !pending?.length}>
               {importing
-                ? 'Importing, this can take a minute...'
+                ? `Importing ${importing}...`
                 : pending?.length
                   ? `Import ${pending.length === 1 ? '1 variant' : `${pending.length} variants`}`
                   : 'Nothing to import'}
@@ -169,7 +183,7 @@ export function ProductPage({ id, priceListId, onPriceListChange }: Props) {
                     {variant.status === 'conflict' && variant.conflict !== 'duplicate_code' && (
                       <Button
                         variant="link"
-                        disabled={importing}
+                        disabled={importing != null}
                         onClick={() => {
                           setToLink(variant)
                           confirmLink()

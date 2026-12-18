@@ -33,7 +33,12 @@ export interface CatalogProduct {
 
 export interface ImportResult extends CatalogProduct {
   errors: Array<{ variantId: number; message: string }>
+  /** Pass it back as `after` to import the next batch; null when this was the last one. */
+  next: number | null
 }
+
+/** About 20 writes, so a request stays well within the 50 external calls Cloudflare Workers Free allows. */
+const IMPORT_BATCH = 10
 
 type LoadedVariant = CatalogVariant & { sku?: Resource }
 
@@ -136,15 +141,20 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
 
     getProduct,
 
-    /** Creates only what is missing, so running it again after a failure resumes it. */
-    // shortcut: runs inside the HTTP request, move to the job queue when products exceed a few hundred variants
-    async importProduct(productId: number, priceListId: string): Promise<ImportResult> {
+    /**
+     * Imports the next batch of variants after `after`, in ID order. It creates only what is missing,
+     * so running it again after a failure resumes it, and a refused variant is skipped by the next batch.
+     */
+    async importProduct(productId: number, priceListId: string, after = 0): Promise<ImportResult> {
       const { variants } = await load(productId, priceListId)
+      const pending = variants
+        .filter(({ id, status, priceStatus }) => id > after && (status === 'new' || (status === 'linked' && priceStatus === 'missing')))
+        .sort((a, b) => a.id - b.id)
+      const batch = pending.slice(0, IMPORT_BATCH)
       const category = await printfulCategory()
       const errors: ImportResult['errors'] = []
 
-      for (const variant of variants) {
-        if (variant.status !== 'new' && variant.status !== 'linked') continue
+      for (const variant of batch) {
         try {
           const sku =
             variant.sku ??
@@ -169,7 +179,8 @@ export function catalog(cl: CommerceLayer, pf: Printful) {
           errors.push({ variantId: variant.id, message: error.message })
         }
       }
-      return { ...(await getProduct(productId, priceListId)), errors }
+      const next = pending.length > IMPORT_BATCH ? batch.at(-1)!.id : null
+      return { ...(await getProduct(productId, priceListId)), errors, next }
     },
 
     async linkVariant(productId: number, variantId: number): Promise<void> {
