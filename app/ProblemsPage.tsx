@@ -8,13 +8,14 @@ export function ProblemsPage() {
   const call = useApi()
   const [, setLocation] = useLocation()
   const { data: problems, error, mutate } = useGet<Problem[]>('problems')
-  const [retrying, setRetrying] = useState<string>()
+  const [solving, setSolving] = useState<string>()
 
-  async function retry({ shipmentId, shipmentNumber }: Problem) {
-    setRetrying(shipmentId)
+  async function solve({ shipmentId, shipmentNumber, action }: Problem) {
+    setSolving(shipmentId)
     try {
-      await call(`problems/${shipmentId}/retry`, 'POST')
+      await call(`problems/${shipmentId}/${action}`, 'POST')
       const remaining = await mutate()
+      if (action === 'dismiss') return
       if (remaining?.some((problem) => problem.shipmentId === shipmentId)) {
         toast(`Shipment ${shipmentNumber} was refused again`, { type: 'error' })
       } else {
@@ -24,14 +25,14 @@ export function ProblemsPage() {
       toast((cause as Error).message, { type: 'error' })
       await mutate()
     } finally {
-      setRetrying(undefined)
+      setSolving(undefined)
     }
   }
 
   return (
     <PageLayout
       title="Problems"
-      description="These shipments are on hold because Printful did not receive them. Fix the cause, then retry."
+      description="Shipments that Printful did not receive are on hold: fix the cause, then retry."
       navigationButton={{ label: 'Catalog', onClick: () => setLocation('/') }}
     >
       {error ? (
@@ -39,7 +40,7 @@ export function ProblemsPage() {
       ) : !problems ? (
         <Spinner />
       ) : problems.length === 0 ? (
-        <EmptyState title="No problems" description="Every paid Printful shipment was sent." />
+        <EmptyState title="No problems" description="Every Printful shipment is up to date." />
       ) : (
         problems.map((problem) => (
           <ListItem key={problem.shipmentId}>
@@ -51,15 +52,17 @@ export function ProblemsPage() {
                 {problem.error}
               </Text>
             </div>
-            <Button
-              variant="secondary"
-              size="small"
-              aria-label={`Retry shipment ${problem.shipmentNumber}`}
-              disabled={retrying != null}
-              onClick={() => retry(problem)}
-            >
-              {retrying === problem.shipmentId ? 'Retrying...' : 'Retry'}
-            </Button>
+            {problem.action && (
+              <Button
+                variant="secondary"
+                size="small"
+                aria-label={`${problem.action === 'retry' ? 'Retry' : 'Dismiss'} shipment ${problem.shipmentNumber}`}
+                disabled={solving != null}
+                onClick={() => solve(problem)}
+              >
+                {solving === problem.shipmentId ? 'Wait...' : problem.action === 'retry' ? 'Retry' : 'Dismiss'}
+              </Button>
+            )}
           </ListItem>
         ))
       )}

@@ -20,7 +20,7 @@ export function ProductList() {
       {problems && problems.length > 0 && (
         <Spacer top="14">
           <Alert status="warning">
-            {problems.length === 1 ? '1 shipment was not sent to Printful.' : `${problems.length} shipments were not sent to Printful.`}{' '}
+            {problems.length === 1 ? '1 shipment needs attention.' : `${problems.length} shipments need attention.`}{' '}
             <Button variant="link" onClick={() => setLocation('/problems')}>
               See problems
             </Button>

@@ -33,9 +33,9 @@ export function createHandler(cl: CommerceLayer, catalog: Catalog, orders: Order
     if (method === 'GET' && url.pathname === '/api/products') return catalog.listProducts()
 
     if (method === 'GET' && url.pathname === '/api/problems') return orders.listProblems()
-    const shipmentId = /^\/api\/problems\/(\w+)\/retry$/.exec(url.pathname)?.[1]
+    const [, shipmentId, solve] = /^\/api\/problems\/(\w+)\/(retry|dismiss)$/.exec(url.pathname) ?? []
     if (method === 'POST' && shipmentId) {
-      await orders.retry(shipmentId)
+      await orders[solve as 'retry' | 'dismiss'](shipmentId)
       return {}
     }
 

@@ -1,6 +1,6 @@
 import type { CommerceLayer, Resource, WithRelated } from './commerceLayer.ts'
 import type { Db } from './db.ts'
-import type { Printful, PrintfulOrderInput } from './printful.ts'
+import type { Printful, PrintfulOrder, PrintfulOrderInput, PrintfulPackage } from './printful.ts'
 import { ApiError, HttpError } from './request.ts'
 
 const MAX_ATTEMPTS = 5
@@ -12,6 +12,8 @@ export interface Problem {
   shipmentId: string
   shipmentNumber: string
   error: string
+  /** Null when the next check tries again by itself. */
+  action: 'retry' | 'dismiss' | null
 }
 
 export type Orders = ReturnType<typeof orders>
@@ -52,6 +54,35 @@ function toPrintfulOrder({ resource: shipment, related }: WithRelated): Printful
     },
     items,
   }
+}
+
+/** A full refund also cancels the order in Commerce Layer. */
+function isCanceled({ resource: shipment, related }: WithRelated): boolean {
+  return (
+    shipment.attributes.status === 'cancelled' || related(shipment, 'order')[0]?.attributes.status === 'cancelled'
+  )
+}
+
+/** The request was understood and rejected, so repeating it would not help. */
+function isRefusal(error: unknown): boolean {
+  return error instanceof ApiError && [400, 409, 422].includes(error.status)
+}
+
+/** Commerce Layer requires a weight. It is a placeholder unless every SKU in the package has one, in the same unit. */
+function weigh(
+  parcel: PrintfulPackage,
+  order: PrintfulOrder,
+  { resource: shipment, related }: WithRelated,
+): { weight: number; unit_of_weight: string } {
+  const skus = related(shipment, 'stock_line_items').flatMap((line) => related(line, 'sku'))
+  const weights = parcel.items.map(({ item_id, quantity }) => {
+    const variantId = order.items.find(({ id }) => id === item_id)?.sync_variant_id
+    const sku = skus.find(({ attributes }) => Number(attributes.metadata?.printful_variant_id) === variantId)
+    return { weight: (sku?.attributes.weight ?? 0) * quantity, unit: sku?.attributes.unit_of_weight }
+  })
+  const unit = weights[0]?.unit
+  if (!unit || weights.some((item) => !item.weight || item.unit !== unit)) return { weight: 1, unit_of_weight: 'gr' }
+  return { weight: weights.reduce((total, item) => total + item.weight, 0), unit_of_weight: unit }
 }
 
 /** Error text that is safe to store: no customer data, even when Printful quotes it back. */
@@ -111,24 +142,123 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
     return confirmed.id
   }
 
-  async function submit(shipmentId: string, attempts: number): Promise<void> {
-    const save = async (assignments: string, values: unknown[] = []) =>
-      db.query(
-        `update submissions set ${assignments}, updated_at = now()
-         where organization = $1 and test = $2 and shipment_id = $3`,
-        [...(await key()), shipmentId, ...values],
-      )
+  async function save(shipmentId: string, assignments: string, values: unknown[] = []): Promise<void> {
+    await db.query(
+      `update submissions set ${assignments}, updated_at = now()
+       where organization = $1 and test = $2 and shipment_id = $3`,
+      [...(await key()), shipmentId, ...values],
+    )
+  }
 
+  async function loadShipment(shipmentId: string): Promise<WithRelated | undefined> {
+    const include = 'stock_line_items.sku,shipping_address,shipping_method,order,parcels,stock_location'
+    try {
+      return await cl.fetchWith('shipments', shipmentId, include)
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return undefined
+      throw error
+    }
+  }
+
+  async function cancelInPrintful(shipmentId: string): Promise<void> {
+    const order = await pf.findOrder(shipmentId)
+    // A failed order is neither produced nor charged
+    if (order && order.status !== 'canceled' && order.status !== 'failed') {
+      try {
+        await pf.cancelOrder(order.id)
+      } catch (error) {
+        if (!isRefusal(error)) throw error
+        await save(shipmentId, `status = 'cancel_refused', error = $4`, [
+          'Canceled in Commerce Layer, but Printful refused to cancel it. It may still be produced and charged',
+        ])
+        return
+      }
+    }
+    await save(shipmentId, `status = 'closed', error = null`)
+  }
+
+  async function printfulPackage(stockLocation: Resource): Promise<Resource> {
+    const [existing] = await cl.list('packages', {
+      stock_location_id_eq: stockLocation.id,
+      reference_origin_eq: 'printful',
+    })
+    return (
+      existing ??
+      cl.create(
+        'packages',
+        { name: 'Printful', length: 1, width: 1, height: 1, unit_of_length: 'cm', reference_origin: 'printful' },
+        { stock_location: stockLocation },
+      )
+    )
+  }
+
+  /** Copies the packages Printful has sent. The parcel reference tells which ones are already there. */
+  async function updateTracking(found: WithRelated): Promise<void> {
+    const { resource: shipment, related } = found
+    const order = await pf.findOrder(shipment.id)
+    const sent = order?.shipments.filter(({ shipped_at }) => shipped_at) ?? []
+    if (!order || !sent.length) return
+
+    const known = new Set(related(shipment, 'parcels').map(({ attributes }) => attributes.reference))
+    const missing = sent.filter(({ id }) => !known.has(String(id)))
+    if (missing.length) {
+      const box = await printfulPackage(related(shipment, 'stock_location')[0]!)
+      for (const parcel of missing) {
+        await cl.create(
+          'parcels',
+          {
+            ...weigh(parcel, order, found),
+            tracking_number: parcel.tracking_number,
+            reference: String(parcel.id),
+            reference_origin: 'printful',
+            metadata: { tracking_url: parcel.tracking_url, carrier: parcel.carrier },
+          },
+          { shipment, package: box },
+        )
+      }
+    }
+    // Printful archives finished orders
+    if (order.status !== 'fulfilled' && order.status !== 'archived') return
+    if (!['shipped', 'delivered'].includes(shipment.attributes.status)) await cl.update(shipment, { _ship: true })
+    await save(shipment.id, `status = 'closed'`)
+  }
+
+  async function sync(shipmentId: string, status: string): Promise<void> {
+    const found = await loadShipment(shipmentId)
+    // A missing shipment can also mean lost permissions, so it never cancels anything
+    if (!found) return
+    if (isCanceled(found)) return cancelInPrintful(shipmentId)
+    if (status !== 'submitted') return
+    try {
+      await updateTracking(found)
+      await save(shipmentId, 'error = null')
+    } catch (error) {
+      if (!isRefusal(error)) throw error
+      await save(shipmentId, 'error = $4', [`Tracking was not updated. ${safeMessage(error)}`])
+    }
+  }
+
+  // shortcut: two requests per open order at every check, move to Printful webhooks when there are hundreds
+  async function syncOpen(): Promise<void> {
+    const { rows } = await db.query(
+      `select shipment_id, status from submissions
+       where organization = $1 and test = $2 and status in ('submitted', 'failed')`,
+      await key(),
+    )
+    for (const { shipment_id, status } of rows) {
+      await sync(shipment_id, status).catch((error) =>
+        console.error(`Shipment ${shipment_id} was not updated: ${safeMessage(error)}`),
+      )
+    }
+  }
+
+  async function submit(shipmentId: string, attempts: number): Promise<void> {
     let order: PrintfulOrderInput | undefined
     try {
-      const found = await cl
-        .fetchWith('shipments', shipmentId, 'stock_line_items.sku,shipping_address,shipping_method,order')
-        .catch((error) => {
-          if (error instanceof ApiError && error.status === 404) return undefined
-          throw error
-        })
+      const found = await loadShipment(shipmentId)
+      if (found && isCanceled(found)) return await cancelInPrintful(shipmentId)
       if (found?.resource.attributes.status !== 'picking') {
-        // Canceled or put on hold by the merchant. If it returns to picking, discover() queues it again.
+        // Put on hold by the merchant, or deleted. If it returns to picking, discover() queues it again.
         await db.query('delete from submissions where organization = $1 and test = $2 and shipment_id = $3', [
           ...(await key()),
           shipmentId,
@@ -137,17 +267,16 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
       }
       order = toPrintfulOrder(found)
       const printfulOrderId = await sendToPrintful(order)
-      await save(`status = 'submitted', printful_order_id = $4, error = null`, [printfulOrderId])
+      await save(shipmentId, `status = 'submitted', printful_order_id = $4, error = null`, [printfulOrderId])
     } catch (error) {
       const message = safeMessage(error, order?.recipient)
-      const refused = error instanceof ApiError && (error.status === 400 || error.status === 422)
-      if (!(error instanceof SubmissionError) && !refused && attempts < MAX_ATTEMPTS) {
-        await save('error = $4', [message])
+      if (!(error instanceof SubmissionError) && !isRefusal(error) && attempts < MAX_ATTEMPTS) {
+        await save(shipmentId, 'error = $4', [message])
         return
       }
       // Hold first: if this fails the row stays pending, and the next attempt gets here again
       await cl.update({ type: 'shipments', id: shipmentId }, { _on_hold: true })
-      await save(`status = 'failed', error = $4`, [message])
+      await save(shipmentId, `status = 'failed', error = $4`, [message])
     }
   }
 
@@ -164,15 +293,29 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
     async run(): Promise<void> {
       await discover()
       await processDue()
+      await syncOpen()
     },
 
     async listProblems(): Promise<Problem[]> {
       const { rows } = await db.query(
-        `select shipment_id as "shipmentId", shipment_number as "shipmentNumber", error from submissions
-         where organization = $1 and test = $2 and status = 'failed' order by updated_at desc`,
+        `select shipment_id as "shipmentId", shipment_number as "shipmentNumber", error,
+           case status when 'failed' then 'retry' when 'cancel_refused' then 'dismiss' end as action
+         from submissions
+         where organization = $1 and test = $2
+           and (status in ('failed', 'cancel_refused') or (status = 'submitted' and error is not null))
+         order by updated_at desc`,
         await key(),
       )
       return rows
+    },
+
+    async dismiss(shipmentId: string): Promise<void> {
+      const { rows } = await db.query(
+        `update submissions set status = 'closed', updated_at = now()
+         where organization = $1 and test = $2 and shipment_id = $3 and status = 'cancel_refused' returning 1`,
+        [...(await key()), shipmentId],
+      )
+      if (!rows.length) throw new HttpError(409, 'This problem is no longer open')
     },
 
     async retry(shipmentId: string): Promise<void> {

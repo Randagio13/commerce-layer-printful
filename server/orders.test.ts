@@ -4,7 +4,7 @@ import { PGlite } from '@electric-sql/pglite'
 import type { CommerceLayer, Resource } from './commerceLayer.ts'
 import { type Db, schema } from './db.ts'
 import { orders } from './orders.ts'
-import { type Printful, type PrintfulOrderInput, printful } from './printful.ts'
+import { type Printful, type PrintfulOrder, type PrintfulOrderInput, type PrintfulPackage, printful } from './printful.ts'
 import { ApiError } from './request.ts'
 
 const memory = new PGlite()
@@ -12,8 +12,17 @@ const db: Db = memory
 await db.query(schema)
 after(() => memory.close())
 
-let shipments: Record<string, { status: string; printfulVariantId?: number; shippingMethod?: object }>
-let printfulOrders: Map<string, { id: number; status: string; error: string | null; input: PrintfulOrderInput }>
+interface FakeShipment {
+  status: string
+  orderStatus?: string
+  printfulVariantId?: number
+  shippingMethod?: object
+  weight?: number
+}
+let shipments: Record<string, FakeShipment>
+let created: Array<Resource & { related: Record<string, { id: string }> }>
+let printfulOrders: Map<string, PrintfulOrder & { input: PrintfulOrderInput }>
+let refuseCancel: Error | undefined
 let failCreate: Error | undefined
 let confirmStatus: string
 let isTest: boolean
@@ -22,10 +31,19 @@ let confirmed: number[]
 const cl = {
   slug: 'demo',
   isTest: async () => isTest,
-  list: async () =>
-    Object.entries(shipments)
+  list: async (type: string, filters: Record<string, string>) => {
+    if (type === 'packages') {
+      return created.filter((item) => item.type === type && item.related.stock_location!.id === filters.stock_location_id_eq)
+    }
+    return Object.entries(shipments)
       .filter(([, { status }]) => status === 'picking')
-      .map(([id]) => ({ id, type: 'shipments', attributes: { number: `N-${id}` } })),
+      .map(([id]) => ({ id, type: 'shipments', attributes: { number: `N-${id}` } }))
+  },
+  create: async (type: string, attributes: Record<string, unknown>, related: Record<string, { id: string }>) => {
+    const item = { id: `${type}-${created.length}`, type, attributes, related }
+    created.push(item)
+    return item
+  },
   fetchOne: async (type: string, id: string) => ({ id, type, attributes: { status: shipments[id]!.status } }),
   fetchWith: async (type: string, id: string) => {
     const shipment = shipments[id]
@@ -38,15 +56,17 @@ const cl = {
           attributes: { first_name: 'Ada', last_name: 'Rossi', line_1: 'Via Roma 1', city: 'Milano', country_code: 'IT', zip_code: '20121' },
         },
       ],
-      order: [{ id: 'order', type: 'orders', attributes: { customer_email: 'ada@example.com' } }],
+      order: [{ id: 'order', type: 'orders', attributes: { customer_email: 'ada@example.com', status: shipment.orderStatus ?? 'approved' } }],
+      stock_location: [{ id: 'location', type: 'stock_locations', attributes: {} }],
+      parcels: created.filter((item) => item.type === 'parcels' && item.related.shipment!.id === id),
       shipping_method: [{ id: 'method', type: 'shipping_methods', attributes: { metadata: shipment.shippingMethod ?? {} } }],
       stock_line_items: [{ id: 'line', type: 'stock_line_items', attributes: { sku_code: 'TEE', quantity: 2 } }],
-      sku: [{ id: 'sku', type: 'skus', attributes: { metadata: { printful_variant_id: shipment.printfulVariantId } } }],
+      sku: [{ id: 'sku', type: 'skus', attributes: { metadata: { printful_variant_id: shipment.printfulVariantId }, weight: shipment.weight, unit_of_weight: 'oz' } }],
     }
     return { resource: { id, type, attributes: { status: shipment.status } }, related: (_: Resource, name: string) => included[name] ?? [] }
   },
   update: async ({ id }: { id: string }, attributes: Record<string, unknown>) => {
-    shipments[id]!.status = attributes._on_hold ? 'on_hold' : 'picking'
+    shipments[id]!.status = attributes._on_hold ? 'on_hold' : attributes._ship ? 'shipped' : 'picking'
   },
 } as unknown as CommerceLayer
 
@@ -55,7 +75,14 @@ const pf = {
   createOrder: async (input: PrintfulOrderInput) => {
     if (failCreate) throw failCreate
     assert.ok(!printfulOrders.has(input.external_id), 'duplicate order')
-    const order = { id: printfulOrders.size + 1, status: 'draft', error: null, input }
+    const order = {
+      id: printfulOrders.size + 1,
+      status: 'draft',
+      error: null,
+      items: [{ id: 500, sync_variant_id: 11 }],
+      shipments: [],
+      input,
+    }
     printfulOrders.set(input.external_id, order)
     return order
   },
@@ -65,7 +92,22 @@ const pf = {
     confirmed.push(id)
     return Object.assign([...printfulOrders.values()].find((order) => order.id === id)!, { status: confirmStatus })
   },
+  cancelOrder: async (id: number) => {
+    if (refuseCancel) throw refuseCancel
+    ;[...printfulOrders.values()].find((order) => order.id === id)!.status = 'canceled'
+  },
 } as unknown as Printful
+
+const parcel = (id: number, overrides = {}): PrintfulPackage => ({
+  id,
+  carrier: 'FEDEX',
+  tracking_number: `TRACK-${id}`,
+  tracking_url: `https://track.test/${id}`,
+  shipped_at: 1797429960,
+  items: [{ item_id: 500, quantity: 2 }],
+  ...overrides,
+})
+const parcels = () => created.filter(({ type }) => type === 'parcels')
 
 const submissions = orders(db, cl, pf)
 const rows = async () => (await db.query('select shipment_id, status, attempts, error from submissions')).rows
@@ -75,6 +117,8 @@ beforeEach(async () => {
   await db.query('delete from submissions')
   shipments = { s1: { status: 'picking', printfulVariantId: 11 } }
   printfulOrders = new Map()
+  created = []
+  refuseCancel = undefined
   failCreate = undefined
   confirmStatus = 'pending'
   isTest = true
@@ -123,7 +167,12 @@ test('a shipment the merchant must fix goes on hold, then retry sends it', async
   assert.equal(shipments.s1!.status, 'on_hold')
   assert.deepEqual([...printfulOrders.keys()], ['s2'])
   assert.deepEqual(await submissions.listProblems(), [
-    { shipmentId: 's1', shipmentNumber: 'N-s1', error: 'SKU TEE is not linked to a Printful variant' },
+    {
+      shipmentId: 's1',
+      shipmentNumber: 'N-s1',
+      error: 'SKU TEE is not linked to a Printful variant',
+      action: 'retry',
+    },
   ])
 
   shipments.s1!.printfulVariantId = 11
@@ -193,9 +242,103 @@ test('shipments canceled, held or deleted before sending are dropped', async () 
 })
 
 test('an order canceled in Printful is reported, not sent again', async () => {
-  printfulOrders.set('s1', { id: 9, status: 'canceled', error: null, input: {} as PrintfulOrderInput })
+  printfulOrders.set('s1', {
+    id: 9,
+    status: 'canceled',
+    error: null,
+    items: [],
+    shipments: [],
+    input: {} as PrintfulOrderInput,
+  })
   await submissions.run()
   assert.match((await submissions.listProblems())[0]!.error, /canceled in Printful/)
+})
+
+test('each package becomes one parcel, and the last one ships the shipment', async () => {
+  await submissions.run()
+  const order = printfulOrders.get('s1')!
+  Object.assign(order, { status: 'partial', shipments: [parcel(1), parcel(2, { shipped_at: null })] })
+  await submissions.run()
+  await submissions.run()
+
+  assert.deepEqual(parcels().map(({ attributes }) => attributes), [
+    {
+      weight: 1,
+      unit_of_weight: 'gr',
+      tracking_number: 'TRACK-1',
+      reference: '1',
+      reference_origin: 'printful',
+      metadata: { tracking_url: 'https://track.test/1', carrier: 'FEDEX' },
+    },
+  ])
+  assert.equal(shipments.s1!.status, 'picking')
+
+  Object.assign(order, { status: 'fulfilled', shipments: [parcel(1), parcel(2)] })
+  await submissions.run()
+  await submissions.run()
+  assert.deepEqual(parcels().map(({ attributes }) => attributes.tracking_number), ['TRACK-1', 'TRACK-2'])
+  assert.equal(created.filter(({ type }) => type === 'packages').length, 1)
+  assert.equal(shipments.s1!.status, 'shipped')
+  assert.equal((await rows())[0].status, 'closed')
+})
+
+test('a parcel weighs as much as its SKUs when they have a weight', async () => {
+  shipments.s1!.weight = 4.5
+  await submissions.run()
+  Object.assign(printfulOrders.get('s1')!, { status: 'fulfilled', shipments: [parcel(1)] })
+  await submissions.run()
+  assert.deepEqual([parcels()[0]!.attributes.weight, parcels()[0]!.attributes.unit_of_weight], [9, 'oz'])
+})
+
+test('a fully refunded order is canceled in Printful, once', async () => {
+  await submissions.run()
+  shipments.s1!.orderStatus = 'cancelled'
+  await submissions.run()
+  await submissions.run()
+  assert.equal(printfulOrders.get('s1')!.status, 'canceled')
+  assert.equal((await rows())[0].status, 'closed')
+  assert.deepEqual(await submissions.listProblems(), [])
+})
+
+test('an order refunded before it was sent never reaches Printful', async () => {
+  shipments.s1!.orderStatus = 'cancelled'
+  await submissions.run()
+  await submissions.run()
+  assert.equal(printfulOrders.size, 0)
+  assert.equal((await rows())[0].status, 'closed')
+})
+
+test('a refused cancellation is shown until the merchant dismisses it', async () => {
+  await submissions.run()
+  shipments.s1!.status = 'cancelled'
+  refuseCancel = new ApiError(400, 'in production')
+  await submissions.run()
+  const [problem] = await submissions.listProblems()
+  assert.equal(problem?.action, 'dismiss')
+  assert.match(problem!.error, /may still be produced and charged/)
+
+  await assert.rejects(submissions.retry('s1'), { status: 409 })
+  await submissions.dismiss('s1')
+  await submissions.run()
+  assert.deepEqual(await submissions.listProblems(), [])
+})
+
+test('a cancellation is repeated when Printful does not answer', async () => {
+  await submissions.run()
+  shipments.s1!.orderStatus = 'cancelled'
+  refuseCancel = new ApiError(503, 'unavailable')
+  await submissions.run()
+  assert.equal((await rows())[0].status, 'submitted')
+  refuseCancel = undefined
+  await submissions.run()
+  assert.equal(printfulOrders.get('s1')!.status, 'canceled')
+})
+
+test('a missing shipment never cancels the Printful order', async () => {
+  await submissions.run()
+  delete shipments.s1
+  await submissions.run()
+  assert.equal(printfulOrders.get('s1')!.status, 'draft')
 })
 
 test('creating or updating an order in Printful never confirms it', async (t) => {

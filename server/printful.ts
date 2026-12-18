@@ -29,6 +29,18 @@ export interface PrintfulOrder {
   id: number
   status: string
   error: string | null
+  items: Array<{ id: number; sync_variant_id: number }>
+  shipments: PrintfulPackage[]
+}
+
+/** Printful calls it a shipment, Commerce Layer a parcel. */
+export interface PrintfulPackage {
+  id: number
+  carrier: string
+  tracking_number: string | null
+  tracking_url: string | null
+  shipped_at: number | null
+  items: Array<{ item_id: number; quantity: number }>
 }
 
 export type Printful = ReturnType<typeof printful>
@@ -80,5 +92,10 @@ export function printful({ token, storeId }: { token: string; storeId?: string }
 
     /** Charges the merchant and starts production. */
     confirmOrder: async (id: number): Promise<PrintfulOrder> => (await call(`/orders/${id}/confirm`, 'POST')).result,
+
+    /** Refused once production has started. */
+    cancelOrder: async (id: number): Promise<void> => {
+      await call(`/orders/${id}`, 'DELETE')
+    },
   }
 }

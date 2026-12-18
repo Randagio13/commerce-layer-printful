@@ -7,6 +7,7 @@ export interface Db {
 /**
  * One row per Commerce Layer shipment to send to Printful. It is also the job queue: a pending row is
  * attempted when `next_attempt_at` has passed. It holds no customer data.
+ * `closed` is final: shipped, canceled, or a refused cancellation the merchant dismissed.
  */
 export const schema = `
   create table if not exists submissions (
@@ -14,7 +15,7 @@ export const schema = `
     test boolean not null,
     shipment_id text not null,
     shipment_number text not null,
-    status text not null default 'pending' check (status in ('pending', 'submitted', 'failed')),
+    status text not null default 'pending' check (status in ('pending', 'submitted', 'failed', 'cancel_refused', 'closed')),
     printful_order_id bigint,
     attempts integer not null default 0,
     next_attempt_at timestamptz not null default now(),
