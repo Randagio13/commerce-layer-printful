@@ -1,6 +1,6 @@
 # Commerce Layer–Printful integration
 
-Imports Printful products into Commerce Layer as SKUs with prices, keeps those prices in step with the Printful retail prices, and sends paid shipments to Printful. It copies tracking back, cancels refunded orders in Printful and lists the orders Printful stops. It keeps no database: the Printful state of each shipment is stored in its Commerce Layer metadata. See [the decisions](docs/adr/0001-self-hosted-integration.md) and [the glossary](GLOSSARY.md).
+Imports Printful products into Commerce Layer as SKUs with prices, keeps those prices in step with the Printful retail prices, shows what each variant costs from Printful and the margin left, and sends paid shipments to Printful. It copies tracking back, cancels refunded orders in Printful and lists the orders Printful stops. It keeps no database: the Printful state of each shipment is stored in its Commerce Layer metadata. See [the decisions](docs/adr/0001-self-hosted-integration.md) and [the glossary](GLOSSARY.md).
 
 ## Run locally
 

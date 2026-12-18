@@ -101,6 +101,7 @@ export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, s
     const priceListId = url.searchParams.get('priceListId') || undefined
     if (method === 'GET' && url.pathname === '/api/price-lists') return catalog.listPriceLists()
     if (method === 'GET' && url.pathname === '/api/products') return catalog.listProducts()
+    if (method === 'GET' && url.pathname === '/api/countries') return catalog.listCountries()
 
     if (method === 'GET' && url.pathname === '/api/problems') return orders.listProblems()
     if (method === 'POST' && url.pathname === '/api/check') return orders.checkNow(url.searchParams.get('after') ?? '')
@@ -112,6 +113,11 @@ export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, s
 
     const [, productId, action] = /^\/api\/products\/(\d+)(?:\/(.+))?$/.exec(url.pathname) ?? []
     if (productId && method === 'GET' && !action) return catalog.getProduct(Number(productId), priceListId)
+    if (productId && method === 'GET' && action === 'costs') {
+      const country = url.searchParams.get('country') ?? ''
+      if (!/^[A-Z]{2}$/.test(country)) throw new HttpError(400, 'Choose a country')
+      return catalog.getCosts(Number(productId), country)
+    }
     if (productId && method === 'POST' && action === 'import') {
       if (!priceListId) throw new HttpError(400, 'Select a price list')
       const variantId = url.searchParams.get('variantId')

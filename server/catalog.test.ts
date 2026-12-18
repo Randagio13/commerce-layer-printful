@@ -15,6 +15,8 @@ let db: Stored[]
 let variants: Array<Record<string, unknown>>
 let rateLimitNext: boolean
 let refuseCode: string | undefined
+let estimates: number[] = []
+let refuseEstimate: number | undefined
 let tokenPermissions: Record<string, { actions: string[] }>
 const realFetch = globalThis.fetch
 
@@ -42,6 +44,20 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
   if (url.hostname === 'localhost') return realFetch(input, init)
   if (url.hostname === 'auth.commercelayer.io') return json({ access_token: jwt() })
   if (url.hostname === 'api.printful.com') {
+    if (url.pathname === '/countries') {
+      return json({ result: [{ code: 'IT', name: 'Italy', states: null }, { code: 'US', name: 'United States', states: [] }] })
+    }
+    if (url.pathname === '/products/71') {
+      return json({ result: { variants: [{ id: 4141, price: '10.46' }, { id: 4142, price: '12.46' }] } })
+    }
+    if (url.pathname === '/orders/estimate-costs') {
+      const { recipient, items } = JSON.parse(String(init!.body))
+      estimates.push(items[0].sync_variant_id)
+      if (items[0].sync_variant_id === refuseEstimate) return json({ error: { message: 'Not available there' } }, 400)
+      const subtotal = variants.find(({ id }) => id === items[0].sync_variant_id)!.variant_id === 4142 ? 19 : 17
+      const shipping = recipient.country_code === 'IT' ? 4.5 : 9
+      return json({ result: { costs: { subtotal, shipping, digitization: 1, vat: 2, tax: 0, total: subtotal + shipping + 1 + 2 } } })
+    }
     if (url.pathname === '/store/products') {
       const products = [7, 8].map((id) => ({ id, name: `Product ${id}`, variants: variants.length, thumbnail_url: null }))
       return json({ result: products, paging: { total: products.length } })
@@ -90,6 +106,8 @@ async function fakeFetch(input: string | URL | Request, init?: RequestInit): Pro
 
 const variant = (id: number, overrides = {}) => ({
   id,
+  variant_id: 4141,
+  product: { product_id: 71 },
   name: `Tee / ${id}`,
   sku: `TEE-${id}`,
   retail_price: '35.50',
@@ -119,6 +137,8 @@ beforeEach(() => {
   variants = [variant(1), variant(2)]
   rateLimitNext = false
   refuseCode = undefined
+  estimates = []
+  refuseEstimate = undefined
   tokenPermissions = { skus: { actions: ['create', 'update'] }, prices: { actions: ['create', 'update'] } }
   mock.method(globalThis, 'fetch', fakeFetch)
 })
@@ -165,6 +185,34 @@ test('the catalog says how many variants of each product are imported', async ()
       [8, 2, 0],
     ],
   )
+})
+
+test('cost is one Printful estimate per group of variants that cost the same, shipped to the country', async () => {
+  variants = [variant(1), variant(2), variant(3, { variant_id: 4142 }), variant(4, { files: [] })]
+  const { products } = setup()
+
+  const costs = await products.getCosts(7, 'IT')
+  // 1 and 2 share catalog price and print files; 3 is a bigger size; 4 prints nothing
+  assert.deepEqual(estimates.sort(), [1, 3, 4])
+  assert.deepEqual(costs, [
+    // Production, shipping and tax of one item; the one-time digitization apart
+    { variantId: 1, cost: 23.5, oneTime: 1 },
+    { variantId: 2, cost: 23.5, oneTime: 1 },
+    { variantId: 3, cost: 25.5, oneTime: 1 },
+    { variantId: 4, cost: 23.5, oneTime: 1 },
+  ])
+  assert.equal((await products.getCosts(7, 'CH'))[0]?.cost, 28)
+})
+
+test('a variant Printful cannot estimate has no cost, and the others still do', async () => {
+  variants = [variant(1), variant(3, { variant_id: 4142 })]
+  refuseEstimate = 3
+  const costs = await setup().products.getCosts(7, 'IT')
+  assert.deepEqual(costs.map(({ variantId, cost }) => [variantId, cost]), [[1, 23.5], [3, null]])
+})
+
+test('countries are those Printful estimates without a state', async () => {
+  assert.deepEqual(await setup().products.listCountries(), [{ code: 'IT', name: 'Italy' }])
 })
 
 test('a large product is imported in batches of ten, and a refused variant does not loop', async () => {
