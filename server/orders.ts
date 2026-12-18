@@ -18,11 +18,30 @@ export interface Problem {
 
 export type Orders = ReturnType<typeof orders>
 
-function toPrintfulOrder({ resource: shipment, related }: WithRelated): PrintfulOrderInput {
+function recipientOf({ resource: shipment, related }: WithRelated): PrintfulOrderInput['recipient'] | undefined {
   const [address] = related(shipment, 'shipping_address')
-  const [order] = related(shipment, 'order')
+  if (!address) return undefined
+  const { first_name, last_name, company, line_1, line_2, city, state_code, country_code, zip_code, phone } =
+    address.attributes
+  return {
+    name: [first_name, last_name].filter(Boolean).join(' ') || company,
+    company,
+    address1: line_1,
+    address2: line_2,
+    city,
+    state_code,
+    country_code,
+    zip: zip_code,
+    phone,
+    email: related(shipment, 'order')[0]?.attributes.customer_email,
+  }
+}
+
+function toPrintfulOrder(found: WithRelated): PrintfulOrderInput {
+  const { resource: shipment, related } = found
   const [method] = related(shipment, 'shipping_method')
-  if (!address) throw new SubmissionError('The shipment has no shipping address')
+  const recipient = recipientOf(found)
+  if (!recipient) throw new SubmissionError('The shipment has no shipping address')
 
   const items = related(shipment, 'stock_line_items').map((line) => {
     const [sku] = related(line, 'sku')
@@ -34,24 +53,11 @@ function toPrintfulOrder({ resource: shipment, related }: WithRelated): Printful
   })
   if (!items.length) throw new SubmissionError('The shipment has no items')
 
-  const { first_name, last_name, company, line_1, line_2, city, state_code, country_code, zip_code, phone } =
-    address.attributes
   return {
     external_id: shipment.id,
     // shortcut: set printful_shipping in the shipping method metadata, until the setup screen has the mapping
     shipping: method?.attributes.metadata?.printful_shipping ?? 'STANDARD',
-    recipient: {
-      name: [first_name, last_name].filter(Boolean).join(' ') || company,
-      company,
-      address1: line_1,
-      address2: line_2,
-      city,
-      state_code,
-      country_code,
-      zip: zip_code,
-      phone,
-      email: order?.attributes.customer_email,
-    },
+    recipient,
     items,
   }
 }
@@ -61,6 +67,14 @@ function isCanceled({ resource: shipment, related }: WithRelated): boolean {
   return (
     shipment.attributes.status === 'cancelled' || related(shipment, 'order')[0]?.attributes.status === 'cancelled'
   )
+}
+
+/** What the merchant must know when Printful stops an order by itself. */
+function printfulProblem({ status, error }: PrintfulOrder): string | undefined {
+  const reason = error ? `: ${error}` : ''
+  if (status === 'onhold') return `Printful put the order on hold${reason}. Solve it in Printful and the shipment is released`
+  if (status === 'failed') return `Printful could not process the order${reason}. Solve it in Printful and the shipment is released`
+  if (status === 'canceled') return 'Canceled in Printful, so it will not be shipped. Refund the order to close this problem'
 }
 
 /** The request was understood and rejected, so repeating it would not help. */
@@ -193,11 +207,10 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
   }
 
   /** Copies the packages Printful has sent. The parcel reference tells which ones are already there. */
-  async function updateTracking(found: WithRelated): Promise<void> {
+  async function updateTracking(found: WithRelated, order: PrintfulOrder): Promise<void> {
     const { resource: shipment, related } = found
-    const order = await pf.findOrder(shipment.id)
-    const sent = order?.shipments.filter(({ shipped_at }) => shipped_at) ?? []
-    if (!order || !sent.length) return
+    const sent = order.shipments.filter(({ shipped_at }) => shipped_at)
+    if (!sent.length) return
 
     const known = new Set(related(shipment, 'parcels').map(({ attributes }) => attributes.reference))
     const missing = sent.filter(({ id }) => !known.has(String(id)))
@@ -228,9 +241,27 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
     // A missing shipment can also mean lost permissions, so it never cancels anything
     if (!found) return
     if (isCanceled(found)) return cancelInPrintful(shipmentId)
-    if (status !== 'submitted') return
+    if (status === 'failed') return
+    const { resource: shipment } = found
     try {
-      await updateTracking(found)
+      const order = await pf.findOrder(shipmentId)
+      const problem = order && printfulProblem(order)
+      if (problem) {
+        const error = safeMessage(new SubmissionError(problem), recipientOf(found))
+        // Only a hold we placed is released later, so one the merchant placed stays
+        if (status === 'submitted' && shipment.attributes.status === 'picking') {
+          await cl.update(shipment, { _on_hold: true })
+          await save(shipmentId, `status = 'held', error = $4`, [error])
+        } else {
+          await save(shipmentId, 'error = $4', [error])
+        }
+        return
+      }
+      if (status === 'held') {
+        if (shipment.attributes.status === 'on_hold') await cl.update(shipment, { _picking: true })
+        await save(shipmentId, `status = 'submitted', error = null`)
+      }
+      if (order) await updateTracking(found, order)
       await save(shipmentId, 'error = null')
     } catch (error) {
       if (!isRefusal(error)) throw error
@@ -242,7 +273,7 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
   async function syncOpen(): Promise<void> {
     const { rows } = await db.query(
       `select shipment_id, status from submissions
-       where organization = $1 and test = $2 and status in ('submitted', 'failed')`,
+       where organization = $1 and test = $2 and status in ('submitted', 'held', 'failed')`,
       await key(),
     )
     for (const { shipment_id, status } of rows) {
@@ -302,7 +333,7 @@ export function orders(db: Db, cl: CommerceLayer, pf: Printful) {
            case status when 'failed' then 'retry' when 'cancel_refused' then 'dismiss' end as action
          from submissions
          where organization = $1 and test = $2
-           and (status in ('failed', 'cancel_refused') or (status = 'submitted' and error is not null))
+           and (status in ('failed', 'held', 'cancel_refused') or (status = 'submitted' and error is not null))
          order by updated_at desc`,
         await key(),
       )

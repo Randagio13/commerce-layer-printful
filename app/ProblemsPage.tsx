@@ -32,7 +32,7 @@ export function ProblemsPage() {
   return (
     <PageLayout
       title="Problems"
-      description="Shipments that Printful did not receive are on hold: fix the cause, then retry."
+      description="Fix the cause of each problem. Retry the ones with a button; the others update by themselves at the next check."
       navigationButton={{ label: 'Catalog', onClick: () => setLocation('/') }}
     >
       {error ? (

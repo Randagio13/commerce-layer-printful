@@ -334,6 +334,67 @@ test('a cancellation is repeated when Printful does not answer', async () => {
   assert.equal(printfulOrders.get('s1')!.status, 'canceled')
 })
 
+test('an order Printful puts on hold holds the shipment until Printful resumes it', async () => {
+  await submissions.run()
+  Object.assign(printfulOrders.get('s1')!, { status: 'onhold', error: 'Address in Milano is not valid' })
+  await submissions.run()
+  assert.equal(shipments.s1!.status, 'on_hold')
+  assert.deepEqual(await submissions.listProblems(), [
+    {
+      shipmentId: 's1',
+      shipmentNumber: 'N-s1',
+      error: 'Printful put the order on hold: Address in *** is not valid. Solve it in Printful and the shipment is released',
+      action: null,
+    },
+  ])
+
+  await submissions.run()
+  assert.equal(shipments.s1!.status, 'on_hold')
+
+  Object.assign(printfulOrders.get('s1')!, { status: 'inprocess', error: null })
+  await submissions.run()
+  assert.equal(shipments.s1!.status, 'picking')
+  assert.equal((await rows())[0].status, 'submitted')
+  assert.deepEqual(await submissions.listProblems(), [])
+})
+
+test('a hold the merchant lifts by hand is not placed again', async () => {
+  await submissions.run()
+  printfulOrders.get('s1')!.status = 'onhold'
+  await submissions.run()
+  shipments.s1!.status = 'picking'
+  await submissions.run()
+  assert.equal(shipments.s1!.status, 'picking')
+  assert.equal((await submissions.listProblems()).length, 1)
+})
+
+test('an order canceled in Printful is held until the merchant refunds it', async () => {
+  await submissions.run()
+  printfulOrders.get('s1')!.status = 'canceled'
+  await submissions.run()
+  assert.equal(shipments.s1!.status, 'on_hold')
+  assert.match((await submissions.listProblems())[0]!.error, /will not be shipped/)
+
+  refuseCancel = new Error('cancel must not be called for a canceled order')
+  shipments.s1!.orderStatus = 'cancelled'
+  await submissions.run()
+  assert.equal((await rows())[0].status, 'closed')
+  assert.deepEqual(await submissions.listProblems(), [])
+})
+
+test('a shipment the merchant put on hold is never released', async () => {
+  await submissions.run()
+  shipments.s1!.status = 'on_hold'
+  printfulOrders.get('s1')!.status = 'failed'
+  await submissions.run()
+  assert.match((await submissions.listProblems())[0]!.error, /could not process/)
+
+  printfulOrders.get('s1')!.status = 'pending'
+  await submissions.run()
+  assert.equal(shipments.s1!.status, 'on_hold')
+  assert.deepEqual(await submissions.listProblems(), [])
+})
+
 test('a missing shipment never cancels the Printful order', async () => {
   await submissions.run()
   delete shipments.s1
