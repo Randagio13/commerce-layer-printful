@@ -11,7 +11,8 @@ export function useApi() {
   }
 }
 
-export function useGet<T>(path: string) {
+/** A null path waits: nothing is fetched until it is known. */
+export function useGet<T>(path: string | null) {
   const call = useApi()
   return useSWR<T, Error>(path, (key: string) => call<T>(key), {
     revalidateOnFocus: false,
