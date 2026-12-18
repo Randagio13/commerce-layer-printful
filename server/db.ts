@@ -7,6 +7,7 @@ export interface Db {
 /**
  * One row per Commerce Layer shipment to send to Printful. It is also the job queue: a pending row is
  * attempted when `next_attempt_at` has passed. It holds no customer data.
+ * `held`: Printful stopped the order after it was sent, and we put the shipment on hold.
  * `closed` is final: shipped, canceled, or a refused cancellation the merchant dismissed.
  *
  * The status check is rewritten at every start, so a table created by an older version accepts new statuses.
@@ -28,7 +29,7 @@ export const schema = `
   );
   alter table submissions drop constraint if exists submissions_status_check;
   alter table submissions add constraint submissions_status_check
-    check (status in ('pending', 'submitted', 'failed', 'cancel_refused', 'closed'))`
+    check (status in ('pending', 'submitted', 'failed', 'held', 'cancel_refused', 'closed'))`
 
 export async function connect(connectionString: string): Promise<Db> {
   const pool = new pg.Pool({ connectionString })
