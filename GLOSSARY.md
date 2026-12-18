@@ -13,12 +13,12 @@ The open-source Dashboard application that a merchant adds to their Commerce Lay
 _Avoid_: Commerce Layer plugin
 
 **Commerce Layer integration credentials**:
-The organization-specific client ID and secret the hosted service uses for background access to a merchant's Commerce Layer organization.
+The organization-specific client ID and secret a merchant's deployment uses for its own access to their Commerce Layer organization.
 _Avoid_: Webapp credentials, Dashboard session token
 
-**Printful Public App**:
-The OAuth application a merchant authorizes to connect their Printful store to the integration.
-_Avoid_: Private token integration
+**Printful private token**:
+The Printful API token a merchant creates for their store and sets in their deployment.
+_Avoid_: Printful Public App, OAuth
 
 **Printful store product**:
 A product configured in a merchant's Printful store, including its print files and sellable variants.

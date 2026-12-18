@@ -1,16 +1,9 @@
 import assert from 'node:assert/strict'
-import { after, beforeEach, mock, test } from 'node:test'
-import { PGlite } from '@electric-sql/pglite'
+import { beforeEach, mock, test } from 'node:test'
 import type { CommerceLayer, Resource } from './commerceLayer.ts'
-import { type Db, schema } from './db.ts'
-import { orders } from './orders.ts'
+import { type PrintfulState, orders } from './orders.ts'
 import { type Printful, type PrintfulOrder, type PrintfulOrderInput, type PrintfulPackage, printful } from './printful.ts'
 import { ApiError } from './request.ts'
-
-const memory = new PGlite()
-const db: Db = memory
-await memory.exec(schema)
-after(() => memory.close())
 
 interface FakeShipment {
   status: string
@@ -18,15 +11,22 @@ interface FakeShipment {
   printfulVariantId?: number
   shippingMethod?: object
   weight?: number
+  metadata: PrintfulState
 }
 let shipments: Record<string, FakeShipment>
 let created: Array<Resource & { related: Record<string, { id: string }> }>
 let printfulOrders: Map<string, PrintfulOrder & { input: PrintfulOrderInput }>
 let refuseCancel: Error | undefined
 let failCreate: Error | undefined
+let raceOnCreate: boolean
 let confirmStatus: string
 let isTest: boolean
 let confirmed: number[]
+
+const shipmentResource = (id: string): Resource => {
+  const { status, metadata } = shipments[id]!
+  return { id, type: 'shipments', attributes: { number: `N-${id}`, status, metadata: { ...metadata } } }
+}
 
 const cl = {
   slug: 'demo',
@@ -35,17 +35,20 @@ const cl = {
     if (type === 'packages') {
       return created.filter((item) => item.type === type && item.related.stock_location!.id === filters.stock_location_id_eq)
     }
+    const statuses = filters.status_in?.split(',') ?? (filters.status_eq ? [filters.status_eq] : undefined)
+    const contains = Object.entries(JSON.parse(filters.metadata_jcont ?? '{}'))
     return Object.entries(shipments)
-      .filter(([, { status }]) => status === 'picking')
-      .map(([id]) => ({ id, type: 'shipments', attributes: { number: `N-${id}` } }))
+      .filter(([, { status }]) => !statuses || statuses.includes(status))
+      .filter(([, { metadata }]) => contains.every(([key, value]) => (metadata as any)[key] === value))
+      .map(([id]) => shipmentResource(id))
   },
   create: async (type: string, attributes: Record<string, unknown>, related: Record<string, { id: string }>) => {
     const item = { id: `${type}-${created.length}`, type, attributes, related }
     created.push(item)
     return item
   },
-  fetchOne: async (type: string, id: string) => ({ id, type, attributes: { status: shipments[id]!.status } }),
-  fetchWith: async (type: string, id: string) => {
+  fetchOne: async (_: string, id: string) => shipmentResource(id),
+  fetchWith: async (_: string, id: string) => {
     const shipment = shipments[id]
     if (!shipment) throw new ApiError(404, 'not found')
     const included: Record<string, Resource[]> = {
@@ -63,10 +66,14 @@ const cl = {
       stock_line_items: [{ id: 'line', type: 'stock_line_items', attributes: { sku_code: 'TEE', quantity: 2 } }],
       sku: [{ id: 'sku', type: 'skus', attributes: { metadata: { printful_variant_id: shipment.printfulVariantId }, weight: shipment.weight, unit_of_weight: 'oz' } }],
     }
-    return { resource: { id, type, attributes: { status: shipment.status } }, related: (_: Resource, name: string) => included[name] ?? [] }
+    return { resource: shipmentResource(id), related: (_: Resource, name: string) => included[name] ?? [] }
   },
-  update: async ({ id }: { id: string }, attributes: Record<string, unknown>) => {
-    shipments[id]!.status = attributes._on_hold ? 'on_hold' : attributes._ship ? 'shipped' : 'picking'
+  update: async ({ id }: { id: string }, { metadata, _on_hold, _picking, _ship }: Record<string, any>) => {
+    const shipment = shipments[id]!
+    if (_on_hold) shipment.status = 'on_hold'
+    if (_picking) shipment.status = 'picking'
+    if (_ship) shipment.status = 'shipped'
+    if (metadata) shipment.metadata = metadata
   },
 } as unknown as CommerceLayer
 
@@ -84,6 +91,8 @@ const pf = {
       input,
     }
     printfulOrders.set(input.external_id, order)
+    // Another call created it first
+    if (raceOnCreate) throw new ApiError(400, 'OR-13 External ID already exists')
     return order
   },
   updateOrder: async (id: number, input: PrintfulOrderInput) =>
@@ -109,25 +118,36 @@ const parcel = (id: number, overrides = {}): PrintfulPackage => ({
 })
 const parcels = () => created.filter(({ type }) => type === 'parcels')
 
-const submissions = orders(db, cl, pf)
-const rows = async () => (await db.query('select shipment_id, status, attempts, error from submissions')).rows
-const makeDue = () => db.query('update submissions set next_attempt_at = now()')
+const submissions = orders(cl, pf)
+const state = (id = 's1') => shipments[id]!.metadata
 
-beforeEach(async () => {
-  await db.query('delete from submissions')
-  shipments = { s1: { status: 'picking', printfulVariantId: 11 } }
+/** Presses Check now until every batch is done. */
+async function checkAll() {
+  const errors = []
+  let after: string | null = ''
+  do {
+    const result = await submissions.checkNow(after)
+    errors.push(...result.errors)
+    after = result.next
+  } while (after)
+  return errors
+}
+
+beforeEach(() => {
+  shipments = { s1: { status: 'picking', printfulVariantId: 11, metadata: {} } }
   printfulOrders = new Map()
   created = []
   refuseCancel = undefined
   failCreate = undefined
+  raceOnCreate = false
   confirmStatus = 'pending'
   isTest = true
   confirmed = []
 })
 
 test('a test shipment becomes one Printful draft that is never confirmed', async () => {
-  await submissions.run()
-  await submissions.run()
+  await submissions.sync('s1')
+  await submissions.sync('s1')
 
   assert.equal(printfulOrders.size, 1)
   assert.deepEqual(confirmed, [])
@@ -136,14 +156,19 @@ test('a test shipment becomes one Printful draft that is never confirmed', async
   assert.equal(input.shipping, 'STANDARD')
   assert.equal(input.recipient.name, 'Ada Rossi')
   assert.equal(input.recipient.email, 'ada@example.com')
-  assert.equal((await rows())[0].status, 'submitted')
+  assert.deepEqual(state(), {
+    printful_status: 'submitted',
+    printful_order_id: 1,
+    printful_error: null,
+    printful_problem: false,
+  })
 })
 
 test('a live shipment is confirmed once, with the mapped shipping method', async () => {
   isTest = false
   shipments.s1!.shippingMethod = { printful_shipping: 'PRINTFUL_FAST' }
-  await submissions.run()
-  await submissions.run()
+  await submissions.sync('s1')
+  await submissions.sync('s1')
 
   assert.deepEqual(confirmed, [1])
   assert.equal(printfulOrders.get('s1')!.input.shipping, 'PRINTFUL_FAST')
@@ -151,18 +176,25 @@ test('a live shipment is confirmed once, with the mapped shipping method', async
 
 test('a crash after confirming does not confirm again', async () => {
   isTest = false
-  await submissions.run()
-  await db.query(`update submissions set status = 'pending', next_attempt_at = now()`)
-  await submissions.run()
+  await submissions.sync('s1')
+  shipments.s1!.metadata = {}
+  await submissions.sync('s1')
 
   assert.deepEqual(confirmed, [1])
-  assert.equal((await rows())[0].status, 'submitted')
+  assert.equal(state().printful_status, 'submitted')
+})
+
+test('two webhook calls at once create one Printful order', async () => {
+  raceOnCreate = true
+  await submissions.sync('s1')
+  assert.equal(printfulOrders.size, 1)
+  assert.equal(state().printful_status, 'submitted')
 })
 
 test('a shipment the merchant must fix goes on hold, then retry sends it', async () => {
   shipments.s1!.printfulVariantId = undefined
-  shipments.s2 = { status: 'picking', printfulVariantId: 12 }
-  await submissions.run()
+  shipments.s2 = { status: 'picking', printfulVariantId: 12, metadata: {} }
+  assert.deepEqual(await checkAll(), [])
 
   assert.equal(shipments.s1!.status, 'on_hold')
   assert.deepEqual([...printfulOrders.keys()], ['s2'])
@@ -185,19 +217,19 @@ test('a shipment the merchant must fix goes on hold, then retry sends it', async
 
 test('a failed shipment resumed in Commerce Layer is sent again', async () => {
   failCreate = new ApiError(400, 'refused')
-  await submissions.run()
-  assert.equal((await rows())[0].status, 'failed')
+  await submissions.sync('s1')
+  assert.equal(state().printful_status, 'failed')
 
   failCreate = undefined
   shipments.s1!.status = 'picking'
-  await submissions.run()
-  assert.equal((await rows())[0].status, 'submitted')
+  await submissions.sync('s1')
+  assert.equal(state().printful_status, 'submitted')
 })
 
 test('a refused payment goes on hold and can be confirmed again', async () => {
   isTest = false
   confirmStatus = 'failed'
-  await submissions.run()
+  await submissions.sync('s1')
   assert.match((await submissions.listProblems())[0]!.error, /payment method/)
 
   confirmStatus = 'pending'
@@ -206,39 +238,36 @@ test('a refused payment goes on hold and can be confirmed again', async () => {
   assert.equal(printfulOrders.size, 1)
 })
 
-test('a temporary error waits, then gives up after five attempts', async () => {
+test('a temporary error is thrown for the webhook to retry, and reported by Check now', async () => {
   failCreate = new ApiError(503, 'unavailable')
-  await submissions.run()
-  await submissions.run()
-  assert.deepEqual(await rows(), [{ shipment_id: 's1', status: 'pending', attempts: 1, error: 'unavailable' }])
+  await assert.rejects(submissions.sync('s1'), { status: 503 })
+  assert.deepEqual(await checkAll(), [{ shipmentId: 's1', message: 'unavailable' }])
+  assert.deepEqual(state(), {})
   assert.equal(shipments.s1!.status, 'picking')
 
-  for (let attempt = 2; attempt <= 5; attempt++) {
-    await makeDue()
-    await submissions.run()
-  }
-  assert.equal((await rows())[0].status, 'failed')
-  assert.equal(shipments.s1!.status, 'on_hold')
+  failCreate = undefined
+  assert.deepEqual(await checkAll(), [])
+  assert.equal(state().printful_status, 'submitted')
 })
 
 test('stored errors never contain customer data', async () => {
   failCreate = new ApiError(400, 'Cannot ship to Ada Rossi, Via Roma 1, 20121 Milano (ada@example.com)')
-  await submissions.run()
-  assert.equal((await rows())[0].error, 'Cannot ship to ***, ***, *** *** (***)')
+  await submissions.sync('s1')
+  assert.equal(state().printful_error, 'Cannot ship to ***, ***, *** *** (***)')
 
-  failCreate = new Error('Via Roma 1')
+  failCreate = new ApiError(422, 'Via Roma 1')
   await submissions.retry('s1')
-  assert.equal((await rows())[0].error, 'The request could not be completed')
+  assert.equal(state().printful_error, '***')
 })
 
-test('shipments canceled, held or deleted before sending are dropped', async () => {
-  await db.query(
-    `insert into submissions (organization, test, shipment_id, shipment_number) values ('demo', true, 's1', ''), ('demo', true, 'gone', '')`,
-  )
+test('shipments canceled, held or deleted before sending are left alone', async () => {
   shipments.s1!.status = 'on_hold'
-  await submissions.run()
-  assert.deepEqual(await rows(), [])
+  shipments.s2 = { status: 'cancelled', metadata: {} }
+  await checkAll()
+  await submissions.sync('s2')
+  await submissions.sync('gone')
   assert.equal(printfulOrders.size, 0)
+  assert.deepEqual([state('s1'), state('s2')], [{}, {}])
 })
 
 test('an order canceled in Printful is reported, not sent again', async () => {
@@ -250,16 +279,33 @@ test('an order canceled in Printful is reported, not sent again', async () => {
     shipments: [],
     input: {} as PrintfulOrderInput,
   })
-  await submissions.run()
+  await submissions.sync('s1')
   assert.match((await submissions.listProblems())[0]!.error, /canceled in Printful/)
 })
 
+test('Check now goes through every open shipment in small batches', async () => {
+  for (let n = 2; n <= 12; n++) shipments[`s${String(n).padStart(2, '0')}`] = { status: 'picking', printfulVariantId: 11, metadata: {} }
+  const first = await submissions.checkNow()
+  assert.equal(printfulOrders.size, 5)
+  assert.ok(first.next)
+  await checkAll()
+  assert.equal(printfulOrders.size, 12)
+})
+
+test('Check now finds a shipment canceled after it was sent', async () => {
+  await submissions.sync('s1')
+  shipments.s1!.status = 'cancelled'
+  await checkAll()
+  assert.equal(printfulOrders.get('s1')!.status, 'canceled')
+  assert.equal(state().printful_status, 'closed')
+})
+
 test('each package becomes one parcel, and the last one ships the shipment', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   const order = printfulOrders.get('s1')!
   Object.assign(order, { status: 'partial', shipments: [parcel(1), parcel(2, { shipped_at: null })] })
-  await submissions.run()
-  await submissions.run()
+  await submissions.sync('s1')
+  await submissions.sync('s1')
 
   assert.deepEqual(parcels().map(({ attributes }) => attributes), [
     {
@@ -274,70 +320,71 @@ test('each package becomes one parcel, and the last one ships the shipment', asy
   assert.equal(shipments.s1!.status, 'picking')
 
   Object.assign(order, { status: 'fulfilled', shipments: [parcel(1), parcel(2)] })
-  await submissions.run()
-  await submissions.run()
+  await submissions.sync('s1')
+  await submissions.sync('s1')
   assert.deepEqual(parcels().map(({ attributes }) => attributes.tracking_number), ['TRACK-1', 'TRACK-2'])
   assert.equal(created.filter(({ type }) => type === 'packages').length, 1)
   assert.equal(shipments.s1!.status, 'shipped')
-  assert.equal((await rows())[0].status, 'closed')
+  assert.equal(state().printful_status, 'closed')
 })
 
 test('a parcel weighs as much as its SKUs when they have a weight', async () => {
   shipments.s1!.weight = 4.5
-  await submissions.run()
+  await submissions.sync('s1')
   Object.assign(printfulOrders.get('s1')!, { status: 'fulfilled', shipments: [parcel(1)] })
-  await submissions.run()
+  await submissions.sync('s1')
   assert.deepEqual([parcels()[0]!.attributes.weight, parcels()[0]!.attributes.unit_of_weight], [9, 'oz'])
 })
 
 test('a fully refunded order is canceled in Printful, once', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   shipments.s1!.orderStatus = 'cancelled'
-  await submissions.run()
-  await submissions.run()
+  await submissions.sync('s1')
+  refuseCancel = new Error('cancel must not be called twice')
+  await submissions.sync('s1')
   assert.equal(printfulOrders.get('s1')!.status, 'canceled')
-  assert.equal((await rows())[0].status, 'closed')
+  assert.equal(state().printful_status, 'closed')
   assert.deepEqual(await submissions.listProblems(), [])
 })
 
 test('an order refunded before it was sent never reaches Printful', async () => {
   shipments.s1!.orderStatus = 'cancelled'
-  await submissions.run()
-  await submissions.run()
+  await submissions.sync('s1')
   assert.equal(printfulOrders.size, 0)
-  assert.equal((await rows())[0].status, 'closed')
 })
 
 test('a refused cancellation is shown until the merchant dismisses it', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   shipments.s1!.status = 'cancelled'
   refuseCancel = new ApiError(400, 'in production')
-  await submissions.run()
+  await submissions.sync('s1')
   const [problem] = await submissions.listProblems()
   assert.equal(problem?.action, 'dismiss')
   assert.match(problem!.error, /may still be produced and charged/)
 
   await assert.rejects(submissions.retry('s1'), { status: 409 })
   await submissions.dismiss('s1')
-  await submissions.run()
+  await checkAll()
   assert.deepEqual(await submissions.listProblems(), [])
+  await assert.rejects(submissions.dismiss('s1'), { status: 409 })
 })
 
 test('a cancellation is repeated when Printful does not answer', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   shipments.s1!.orderStatus = 'cancelled'
   refuseCancel = new ApiError(503, 'unavailable')
-  await submissions.run()
-  assert.equal((await rows())[0].status, 'submitted')
+  await assert.rejects(submissions.sync('s1'))
+  assert.equal(state().printful_status, 'submitted')
   refuseCancel = undefined
-  await submissions.run()
+  await submissions.sync('s1')
   assert.equal(printfulOrders.get('s1')!.status, 'canceled')
 })
 
 test('an order Printful puts on hold holds the shipment until Printful resumes it', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   Object.assign(printfulOrders.get('s1')!, { status: 'onhold', error: 'Address in Milano is not valid' })
-  await submissions.run()
+  await submissions.sync('s1')
+  await submissions.sync('s1')
   assert.equal(shipments.s1!.status, 'on_hold')
   assert.deepEqual(await submissions.listProblems(), [
     {
@@ -348,57 +395,54 @@ test('an order Printful puts on hold holds the shipment until Printful resumes i
     },
   ])
 
-  await submissions.run()
-  assert.equal(shipments.s1!.status, 'on_hold')
-
   Object.assign(printfulOrders.get('s1')!, { status: 'inprocess', error: null })
-  await submissions.run()
+  await submissions.sync('s1')
   assert.equal(shipments.s1!.status, 'picking')
-  assert.equal((await rows())[0].status, 'submitted')
+  assert.equal(state().printful_status, 'submitted')
   assert.deepEqual(await submissions.listProblems(), [])
 })
 
 test('a hold the merchant lifts by hand is not placed again', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   printfulOrders.get('s1')!.status = 'onhold'
-  await submissions.run()
+  await submissions.sync('s1')
   shipments.s1!.status = 'picking'
-  await submissions.run()
+  await submissions.sync('s1')
   assert.equal(shipments.s1!.status, 'picking')
   assert.equal((await submissions.listProblems()).length, 1)
 })
 
 test('an order canceled in Printful is held until the merchant refunds it', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   printfulOrders.get('s1')!.status = 'canceled'
-  await submissions.run()
+  await submissions.sync('s1')
   assert.equal(shipments.s1!.status, 'on_hold')
   assert.match((await submissions.listProblems())[0]!.error, /will not be shipped/)
 
   refuseCancel = new Error('cancel must not be called for a canceled order')
   shipments.s1!.orderStatus = 'cancelled'
-  await submissions.run()
-  assert.equal((await rows())[0].status, 'closed')
+  await submissions.sync('s1')
+  assert.equal(state().printful_status, 'closed')
   assert.deepEqual(await submissions.listProblems(), [])
 })
 
 test('a shipment the merchant put on hold is never released', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   shipments.s1!.status = 'on_hold'
   printfulOrders.get('s1')!.status = 'failed'
-  await submissions.run()
+  await submissions.sync('s1')
   assert.match((await submissions.listProblems())[0]!.error, /could not process/)
 
   printfulOrders.get('s1')!.status = 'pending'
-  await submissions.run()
+  await submissions.sync('s1')
   assert.equal(shipments.s1!.status, 'on_hold')
   assert.deepEqual(await submissions.listProblems(), [])
 })
 
 test('a missing shipment never cancels the Printful order', async () => {
-  await submissions.run()
+  await submissions.sync('s1')
   delete shipments.s1
-  await submissions.run()
+  await submissions.sync('s1')
   assert.equal(printfulOrders.get('s1')!.status, 'draft')
 })
 
