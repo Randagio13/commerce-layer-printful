@@ -322,6 +322,18 @@ export function orders(cl: CommerceLayer, pf: Printful) {
       return { next: ids.length > BATCH ? batch.at(-1)! : null, errors }
     },
 
+    /**
+     * Active markets whose inventory model does not split shipments. There an order mixing Printful
+     * and other products gets one shipment, which Printful refuses for the lines it does not make.
+     */
+    async unsplitMarkets(): Promise<string[]> {
+      const markets = await cl.list('markets', {
+        inventory_model_strategy_not_eq: 'split_shipments',
+        disabled_at_null: 'true',
+      })
+      return markets.map(({ attributes }) => attributes.name)
+    },
+
     async listProblems(): Promise<Problem[]> {
       const shipments = await cl.list('shipments', {
         shipping_category_code_eq: 'printful',

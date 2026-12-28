@@ -104,6 +104,7 @@ export function createApi(cl: CommerceLayer, catalog: Catalog, orders: Orders, s
     if (method === 'GET' && url.pathname === '/api/countries') return catalog.listCountries()
 
     if (method === 'GET' && url.pathname === '/api/problems') return orders.listProblems()
+    if (method === 'GET' && url.pathname === '/api/unsplit-markets') return orders.unsplitMarkets()
     if (method === 'POST' && url.pathname === '/api/check') return orders.checkNow(url.searchParams.get('after') ?? '')
     const [, shipmentId, solve] = /^\/api\/problems\/(\w+)\/(retry|dismiss)$/.exec(url.pathname) ?? []
     if (method === 'POST' && shipmentId) {
