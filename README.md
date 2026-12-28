@@ -2,6 +2,11 @@
 
 Imports Printful products into Commerce Layer as SKUs with prices, keeps those prices in step with the Printful retail prices, shows what each variant costs from Printful and the margin left, and sends paid shipments to Printful. It copies tracking back, cancels refunded orders in Printful and lists the orders Printful stops. It keeps no database: the Printful state of each shipment is stored in its Commerce Layer metadata. See [the decisions](docs/adr/0001-self-hosted-integration.md) and [the glossary](GLOSSARY.md).
 
+## Before you start
+
+- **Commerce Layer:** integration API credentials with the **Admin** role, one pair for test and one for live. The app creates SKUs, prices, packages, parcels and webhooks, and updates shipments.
+- **Printful:** a private token with the `orders`, `sync_products/read` and `webhooks` scopes. An account-level token also needs `PRINTFUL_STORE_ID`, the store to use.
+
 ## Run locally
 
 Requires Node 24 or later and pnpm.
@@ -19,6 +24,10 @@ Requires Node 24 or later and pnpm.
 Each merchant deploys their own copy. It serves the app and the API from one address, with the settings of `.env.example` as environment variables. Pick one platform. Deploy test and live as separate copies, each with its own Commerce Layer credentials. **A copy with live credentials confirms orders, and Printful charges you.**
 
 Every market that sells Printful products needs an inventory model with the **Split shipments** strategy, so an order mixing Printful and other products gets a shipment of its own for the Printful lines. The catalog warns about the markets that do not.
+
+The first import creates the **Printful** shipping category and puts the imported SKUs in it. A Printful shipment is sent with Printful's `STANDARD` service. For another one, add `printful_shipping` to the metadata of the Commerce Layer shipping method, with the Printful service ID as value, for example `"printful_shipping": "PRINTFUL_FAST"`.
+
+People who use the app need permission to create and update SKUs and prices. Without it, the app names the permissions that are missing.
 
 Then add the deployed address to your Commerce Layer organization as a custom app of type **Generic**: an SKUs app cannot create prices. The type cannot be changed later, and any other type is refused with "Invalid token" in the browser console.
 
