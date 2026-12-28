@@ -1,6 +1,15 @@
 # Commerce Layer–Printful integration
 
-Imports Printful products into Commerce Layer as SKUs with prices, keeps those prices in step with the Printful retail prices, shows what each variant costs from Printful and the margin left, and sends paid shipments to Printful. It copies tracking back, cancels refunded orders in Printful and lists the orders Printful stops. It keeps no database: the Printful state of each shipment is stored in its Commerce Layer metadata. See [the decisions](docs/adr/0001-self-hosted-integration.md) and [the glossary](GLOSSARY.md).
+A self-hosted integration between Commerce Layer and Printful: one deployment per merchant, with no database and no scheduled jobs. The Printful state of each shipment is stored in its Commerce Layer metadata. See [the decisions](docs/adr/0001-self-hosted-integration.md) and [the glossary](GLOSSARY.md).
+
+## What it does
+
+- **Catalog:** imports Printful store products into Commerce Layer as SKUs with images, in the Printful shipping category, with the Printful retail price in a price list you choose. Import a whole product or a single variant; an existing SKU is linked only when you say so.
+- **Prices:** a retail price changed in the Printful Dashboard updates the Commerce Layer price the app created. Prices set by hand are never overwritten; the product page shows the ones that differ from Printful.
+- **Cost and margin:** for each variant, what Printful charges to make and send one item to a country you pick, and the margin left on the retail price.
+- **Orders:** a paid Commerce Layer shipment of Printful SKUs is sent to Printful at once: confirmed in live mode, a draft in test mode. Tracking, holds, failures and cancellations come back to the shipment, and a refunded order is cancelled in Printful.
+- **Problems:** lists the shipments Printful stopped or refused, with Retry, Dismiss and **Check now** for anything a webhook missed.
+- **Setup checks:** warns about markets whose inventory model does not split shipments, and names the permissions a user is missing.
 
 ## Before you start
 
@@ -56,3 +65,9 @@ Every `/api` path goes to the function `api/handler.ts`.
 2. Add the settings under Site configuration → Environment variables, or run `pnpm --package=netlify-cli dlx netlify env:import .env`, then redeploy.
 
 Every `/api` path goes to the function `netlify/functions/api.ts`.
+
+## Known limits
+
+- Cost estimates leave out countries that need a state and ZIP code: the US, Canada, Australia, Brazil and Japan.
+- The Printful shipping service is set per shipping method, in its metadata (`printful_shipping`); `STANDARD` otherwise.
+- A retail price changed through the Printful API sends no webhook: update it from the product page.
