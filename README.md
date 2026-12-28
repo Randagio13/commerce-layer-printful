@@ -19,6 +19,8 @@ Requires Node 24 or later and pnpm.
 
 `pnpm test` and `pnpm typecheck` check the code.
 
+To release, `pnpm release` on `main` raises the version from the conventional commits since the last tag, commits it as `chore(release): vX.Y.Z`, tags it and pushes. The tag opens a draft GitHub Release with generated notes.
+
 ## Deploy
 
 Each merchant deploys their own copy. It serves the app and the API from one address, with the settings of `.env.example` as environment variables. Pick one platform. Deploy test and live as separate copies, each with its own Commerce Layer credentials. **A copy with live credentials confirms orders, and Printful charges you.**

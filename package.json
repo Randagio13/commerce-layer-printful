@@ -15,7 +15,8 @@
     "webhooks": "node --env-file=.env scripts/webhooks.ts",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test"
+    "test": "node --test",
+    "release": "pnpm dlx lerna@10 version --conventional-commits"
   },
   "dependencies": {
     "@commercelayer/app-elements": "^10.1.1",
