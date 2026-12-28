@@ -34,6 +34,7 @@ const placeholders: Product[] = [1, 2, 3].map((id) => ({
 export function ProductList() {
   const { data: products, error, mutate, isValidating } = useGet<Product[]>('products')
   const { data: problems, error: problemsError } = useGet<Problem[]>('problems')
+  const { data: unsplitMarkets } = useGet<string[]>('unsplit-markets')
   const [, setLocation] = useLocation()
 
   return (
@@ -58,6 +59,16 @@ export function ProductList() {
             <Button variant="link" onClick={() => setLocation('/problems')}>
               See problems
             </Button>
+          </Alert>
+        </Spacer>
+      )}
+      {unsplitMarkets && unsplitMarkets.length > 0 && (
+        <Spacer top="14">
+          <Alert status="warning">
+            {unsplitMarkets.length === 1 ? `Market ${unsplitMarkets[0]} does` : `Markets ${unsplitMarkets.join(', ')} do`} not
+            split shipments. An order mixing Printful and other products would reach Printful as one shipment, and
+            Printful would refuse it. In Commerce Layer, set the inventory model of{' '}
+            {unsplitMarkets.length === 1 ? 'this market' : 'these markets'} to the "Split shipments" strategy.
           </Alert>
         </Spacer>
       )}

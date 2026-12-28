@@ -24,6 +24,7 @@ let raceOnCreate: boolean
 let confirmStatus: string
 let isTest: boolean
 let confirmed: number[]
+let marketFilters: Record<string, string> | undefined
 
 const shipmentResource = (id: string): Resource => {
   const { status, metadata } = shipments[id]!
@@ -34,6 +35,10 @@ const cl = {
   slug: 'demo',
   isTest: async () => isTest,
   list: async (type: string, filters: Record<string, string>) => {
+    if (type === 'markets') {
+      marketFilters = filters
+      return [{ id: 'eu', type: 'markets', attributes: { name: 'EU' } }]
+    }
     if (type === 'packages') {
       return created.filter((item) => item.type === type && item.related.stock_location!.id === filters.stock_location_id_eq)
     }
@@ -477,4 +482,10 @@ test('creating or updating an order in Printful never confirms it', async (t) =>
     'POST https://api.printful.com/orders?confirm=false',
     'PUT https://api.printful.com/orders/1?confirm=false',
   ])
+})
+
+test('the markets whose orders would not split Printful lines into their own shipment are named', async () => {
+  assert.deepEqual(await submissions.unsplitMarkets(), ['EU'])
+  // Disabled markets take no orders
+  assert.deepEqual(marketFilters, { inventory_model_strategy_not_eq: 'split_shipments', disabled_at_null: 'true' })
 })
